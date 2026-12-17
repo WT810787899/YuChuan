@@ -1,4 +1,4 @@
-﻿<#
+<#
   雨传 · Windows 资源管理器右键菜单「通过雨传发送」安装。
 
   用 reg.exe 而非 New-Item：路径里的 * 会被 PowerShell 的

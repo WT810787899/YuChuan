@@ -158,3 +158,5 @@ YuChuan/
 Rust 实现，两边通过 `flutter_rust_bridge` 调用。
 
 想深入了解各模块职责、关键流程与本地数据文件，见 **[ARCHITECTURE.md](ARCHITECTURE.md)**。
+
+各版本改了什么，见 **[CHANGELOG.md](CHANGELOG.md)**。

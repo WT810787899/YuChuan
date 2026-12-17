@@ -93,3 +93,7 @@ icon.psd
 
 # 发布产物（可重新生成，不进仓库）
 /dist/
+
+# 便携版运行时数据：Windows 上全部落在 exe 旁的 cache/ 里
+# （聊天记录、联系人、设置、收到的文件、instance.json、诊断日志）
+/cache/
