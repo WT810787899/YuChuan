@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:rust_flutter_ui/src/rust/api/discovery.dart' as rust;
 
+import 'app_paths.dart';
 import 'platform_channel.dart';
 
 /// 发现服务的 Dart 侧封装（T1.3）。
@@ -92,13 +93,9 @@ class DiscoveryService {
   Future<String?> _resolveDataDir() async {
     final override = (Platform.environment['LANCHAT_DATA_DIR'] ?? '').trim();
     if (override.isNotEmpty) return override;
-    if (Platform.isAndroid) {
-      final base = await YuChuanPlatform.filesDir();
-      if (base != null && base.isNotEmpty) return base;
-    }
-    final home = Platform.environment['APPDATA'] ?? Platform.environment['HOME'];
-    if (home == null || home.isEmpty) return null;
-    return [home, 'YuChuan'].join(Platform.pathSeparator);
+    // 便携：Windows 上落在 `<exe目录>\\cache`（见 services/app_paths.dart），
+    // 程序目录不可写时自动回落 %APPDATA%\\YuChuan。
+    return AppPaths.resolve();
   }
 
   /// 读回持久化的 device_id，没有就生成并写入（写失败则退化为进程内 id）。

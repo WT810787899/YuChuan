@@ -24,6 +24,7 @@ class TransferService {
   }
 
   /// 发起发送（会先算哈希，大文件可能耗时，故为 async）。
+  /// 发起发送（先算内容 id：采样哈希，成本与文件大小无关）。
   Future<rust.TransferStatusDto> send({
     required String peerId,
     required String path,

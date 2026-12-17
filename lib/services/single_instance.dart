@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
+import 'app_paths.dart';
+
 /// Windows 单实例「尽力交接」：应用已在运行时，右键「通过雨传发送」
 /// 拉起的第二个进程把文件清单递给运行中的实例后自己退出；连不上
 /// （没在运行/握手失败）就照常启动 —— **不做强制单实例**，多开仍允许。
@@ -20,18 +22,30 @@ class SingleInstance {
   SingleInstance._();
 
   static File defaultInfoFile() {
-    final base = Platform.environment['LOCALAPPDATA'] ??
+    // 便携：与其它数据同目录（`<exe目录>\\cache\\instance.json`），
+    // 整个程序文件夹搬走时，这个「谁在跑」的握手文件也跟着走。
+    final base = AppPaths.windowsRoot() ??
+        Platform.environment['LOCALAPPDATA'] ??
         Platform.environment['TEMP'] ??
         '.';
-    return File('$base\\yuchuan\\instance.json');
+    return File('$base${Platform.pathSeparator}instance.json');
   }
 
-  /// 排查用落地日志：追加到 %TEMP%\\yuchuan_handoff_diag.txt。
+  /// 排查用落地日志：追加到 `<数据目录>/diag/`（便携版在 exe 旁 cache/diag）。
+  /// 原路径 %TEMP%\\yuchuan_handoff_diag.txt。
   /// 交接失败目前全靠静默兜底，线上无从判断卡在哪一步——出问题时看这里。
   static void log(String msg) {
+    // 诊断关闭（默认）→ 直接返回，一个字节都不写。
+    //
+    // `flutter test` 的宿主是 flutter_tester.exe，AppPaths.windowsRoot() 会
+    // 返回 null，以前这里的兜底把日志写进 `%APPDATA%\YuChuan\diag` ——
+    // 用户在自己机器上跑一次测试，C 盘就多出一个「雨传」目录，看起来像
+    // 便携化失效了。诊断日志只对真实运行有意义。
+    if (Platform.environment.containsKey('FLUTTER_TEST')) return;
+    final dir = AppPaths.diagDir(AppPaths.windowsRoot());
+    if (dir == null) return; // 诊断已关闭：不写、也不换地方写
     try {
-      final dir = Platform.environment['TEMP'] ?? '.';
-      File('$dir\\yuchuan_handoff_diag.txt').writeAsStringSync(
+      File('$dir${Platform.pathSeparator}yuchuan_handoff_diag.txt').writeAsStringSync(
           '${DateTime.now().toIso8601String()} pid=${_currentPid()} $msg\n',
           mode: FileMode.append);
     } catch (_) {}
@@ -52,7 +66,8 @@ class SingleInstance {
   }
 
   /// 起控制服务（任一实例启动时调用）。[onShare] 收到交接来的文件清单。
-  /// [infoFile] 默认写 %LOCALAPPDATA%\\yuchuan\\instance.json（测试可注入）。
+  /// [infoFile] 默认写 `<数据目录>/instance.json`（便携版在 exe 旁 cache）。
+  /// 原路径 %LOCALAPPDATA%\\yuchuan\\instance.json（测试可注入）。
   /// 返回监听中的 ServerSocket（失败返回 null，不影响主流程）。
   static Future<ServerSocket?> startControlServer({
     required void Function(List<String> files) onShare,
@@ -106,14 +121,34 @@ class SingleInstance {
 
   /// 带文件参数的新进程调用：尝试交给运行中的实例。
   /// 返回 true = 交接成功（调用方应 exit(0)）。
+  ///
+  /// [waitForPrimary] 为 true 时在 [deadline] 内**反复重试**：多选文件右键
+  /// 发送会同时拉起多个进程，抢到主锁的那个还在初始化、instance.json 还没
+  /// 写出来，其余进程必须等它，否则每个都「没连上」→ 各自开窗口。
   static Future<bool> handoffToRunningInstance(
     List<String> files, {
     File? infoFile,
+    bool waitForPrimary = false,
+    Duration deadline = const Duration(seconds: 6),
   }) async {
     if (files.isEmpty) {
       log('handoff: no files');
       return false;
     }
+    final stopAt = DateTime.now().add(deadline);
+    while (true) {
+      if (await _handoffOnce(files, infoFile: infoFile)) return true;
+      if (!waitForPrimary || DateTime.now().isAfter(stopAt)) return false;
+      // 主进程还在起：等它把 instance.json 写出来
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    }
+  }
+
+  /// 单次握手。成功即返回 true（调用方应 exit(0)）。
+  static Future<bool> _handoffOnce(
+    List<String> files, {
+    File? infoFile,
+  }) async {
     final f = infoFile ?? defaultInfoFile();
     Map<String, dynamic> info;
     try {
@@ -125,6 +160,19 @@ class SingleInstance {
     final port = info['port'];
     if (port is! int || port <= 0) {
       log('handoff: bad port info=$info');
+      return false;
+    }
+    // **死指针检测**：instance.json 里的进程已经退出了，端口自然连不上。
+    //
+    // 不查这一下会浪费 500ms 连接超时（Windows 上连一个已关闭的本地端口
+    // 常常是 timeout 而不是 refused），更糟的是让调用方以为「实例在跑但
+    // 不接活」，于是自己开窗口 —— 用户看到的就是多余窗口。
+    final pid = info['pid'];
+    if (pid is int && pid > 0 && !_processAlive(pid)) {
+      log('handoff: stale instance pid=$pid -> ignore');
+      try {
+        f.deleteSync();
+      } catch (_) {}
       return false;
     }
     Socket? sock;
@@ -157,6 +205,54 @@ class SingleInstance {
       sock?.destroy();
     }
   }
+
+  /// 进程是否还活着（`OpenProcess` + `GetExitCodeProcess`）。
+  ///
+  /// 用 ffi 直连 kernel32：`tasklist` 要起一个进程，比连接超时还慢。
+  static bool _processAlive(int pid) {
+    try {
+      final k32 = DynamicLibrary.open('kernel32.dll');
+      final openProcess = k32.lookupFunction<
+          IntPtr Function(Uint32, Int32, Uint32),
+          int Function(int, int, int)>('OpenProcess');
+      final getExitCode = k32.lookupFunction<Int32 Function(IntPtr, Pointer<Uint32>),
+          int Function(int, Pointer<Uint32>)>('GetExitCodeProcess');
+      final closeHandle =
+          k32.lookupFunction<Int32 Function(IntPtr), int Function(int)>(
+              'CloseHandle');
+
+      // PROCESS_QUERY_LIMITED_INFORMATION = 0x1000（Vista+ 最省权限的查询权）
+      final h = openProcess(0x1000, 0, pid);
+      if (h == 0) return false; // 打不开 = 已经没了（或无权，也当没了）
+      try {
+        final code = callocUint32();
+        try {
+          if (getExitCode(h, code) == 0) return true; // 查不到就当活着，别误删
+          // STILL_ACTIVE = 259
+          return code.value == 259;
+        } finally {
+          freeUint32(code);
+        }
+      } finally {
+        closeHandle(h);
+      }
+    } catch (_) {
+      return true; // 判断不了就当活着：宁可多试一次交接，也别乱开窗口
+    }
+  }
+
+  static Pointer<Uint32> callocUint32() {
+    final p = ole32.lookupFunction<Pointer<Uint32> Function(IntPtr),
+        Pointer<Uint32> Function(int)>('CoTaskMemAlloc')(4);
+    return p;
+  }
+
+  static void freeUint32(Pointer<Uint32> p) {
+    ole32.lookupFunction<Void Function(Pointer<Void>),
+        void Function(Pointer<Void>)>('CoTaskMemFree')(p.cast());
+  }
+
+  static final DynamicLibrary ole32 = DynamicLibrary.open('ole32.dll');
 
   /// 唤起目标进程的窗口到前台（本进程刚被用户拉起，有抢焦点的资格）。
   /// 用 WScript.Shell.AppActivate(pid)，零依赖；失败不影响交接。
