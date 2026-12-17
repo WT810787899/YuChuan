@@ -4,6 +4,7 @@
 #   .\scripts\publish_release.ps1                    # 版本取 pubspec.yaml
 #   .\scripts\publish_release.ps1 -Version 1.0.1
 #   .\scripts\publish_release.ps1 -DryRun            # 只看要做什么，不调 API
+#   .\scripts\publish_release.ps1 -SkipAssets        # 只把 Release 正文同步成 CHANGELOG
 #
 # 凭据：走 git 已保存的凭据（git credential fill），不在这里存 token。
 # 本机没装 gh CLI，所以直接用 GitHub REST API。
@@ -12,7 +13,9 @@ param(
     [string]$Version = "",
     [string]$Repo = "WT810787899/YuChuan",
     [string]$DistDir = "dist",
-    [switch]$DryRun
+    [switch]$DryRun,
+    # 只同步 Release 正文，不重传 dist/ 里的产物
+    [switch]$SkipAssets
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,6 +28,26 @@ if (-not $Version) {
     $Version = ($line.Matches[0].Groups[1].Value -split '\+')[0]
 }
 $tag = "v$Version"
+
+# ---- Release 正文：直接取 CHANGELOG.md 里对应版本的章节 ----
+# 发布说明只留一处事实来源，避免 CHANGELOG 和 Release 各写一份、版本一多就对不上。
+$changelogPath = Join-Path $root "CHANGELOG.md"
+if (-not (Test-Path $changelogPath)) { throw "找不到 CHANGELOG.md —— Release 正文取自此文件" }
+$cl = Get-Content -Path $changelogPath -Encoding UTF8
+$headIdx = -1
+for ($i = 0; $i -lt $cl.Count; $i++) {
+    if ($cl[$i] -match ("^##\s+v" + [regex]::Escape($Version) + "\b")) { $headIdx = $i; break }
+}
+if ($headIdx -lt 0) { throw "CHANGELOG.md 里找不到 v$Version 的章节标题（## v$Version）" }
+$section = New-Object System.Collections.Generic.List[string]
+for ($i = $headIdx + 1; $i -lt $cl.Count; $i++) {
+    if ($cl[$i] -match "^##\s+v" -or $cl[$i] -match "^---\s*$") { break }
+    $section.Add($cl[$i])
+}
+while ($section.Count -gt 0 -and $section[$section.Count - 1].Trim() -eq "") { $section.RemoveAt($section.Count - 1) }
+if ($section.Count -eq 0) { throw "CHANGELOG.md 的 v$Version 章节是空的" }
+$changes = ($section -join "`n").Trim()
+Write-Host "正文 : CHANGELOG.md v$Version 章节（$($section.Count) 行）"
 
 $assets = @(
     (Join-Path $DistDir "YuChuan-$Version-windows-portable.zip"),
@@ -88,24 +111,16 @@ $body = @"
 | ``YuChuan-$Version-windows-portable.zip`` | **Windows 便携版**：解压后进 ``雨传\`` 双击 ``雨传.exe`` 即用，免安装；整个文件夹可放 U 盘 |
 | ``YuChuan-$Version-android.apk`` | **Android 安装版**：传到手机点击安装（需允许「安装未知来源应用」） |
 
-### 这一版能做什么
+### 更新内容
 
-- **发现与配对**：同一局域网自动发现设备，配对双端弹窗确认，无需登录/扫码
-- **聊天**：文字、图片、文件、文件夹混排显示；链接可点；双击文字气泡即复制
-- **传文件**：拖拽 / 粘贴 / 系统分享均可；大文件显示进度，支持暂停 · 继续 · 取消 · 重试
-- **断点续传**：中断后从已接收位置继续
-- **离线发送**：对方不在线时排队，上线后自动补发
-- **文件 TAB**：独立文件页，图标/列表视图、排序、筛选、PC 框选、批量操作
-- **打开方式**：调起系统程序列表，可选「始终 / 仅一次」并记住
-- **后台保活**：安卓切后台不断开
-- **外观**：主题色、壁纸（不透明度/模糊度）、深浅色独立记忆
+$changes
 
 ### 平台
 
 - Windows 10/11 x64
 - Android arm64-v8a
 
-详细功能见 [README](https://github.com/$Repo/blob/main/README.md)，架构见 [ARCHITECTURE.md](https://github.com/$Repo/blob/main/ARCHITECTURE.md)。
+完整更新日志见 [CHANGELOG](https://github.com/$Repo/blob/main/CHANGELOG.md)，功能见 [README](https://github.com/$Repo/blob/main/README.md)，架构见 [ARCHITECTURE.md](https://github.com/$Repo/blob/main/ARCHITECTURE.md)。
 "@
 
 $existing = $null
@@ -116,8 +131,11 @@ try {
 }
 
 if ($existing) {
-    Write-Host "Release $tag 已存在（id=$($existing.id)），直接补传产物"
-    $release = $existing
+    # 已存在就把正文同步成 CHANGELOG 的当前内容 —— 否则改了更新日志、Release 页面
+    # 还是旧文案，两边对不上。资产另行按需重传。
+    $patchPayload = @{ body = $body } | ConvertTo-Json -Depth 5
+    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/$($existing.id)" -Headers $headers -Method Patch -Body ([System.Text.Encoding]::UTF8.GetBytes($patchPayload)) -ContentType "application/json; charset=utf-8"
+    Write-Host "Release $tag 已存在（id=$($release.id)），正文已按 CHANGELOG 同步"
 } else {
     $payload = @{
         tag_name         = $tag
@@ -128,6 +146,12 @@ if ($existing) {
     } | ConvertTo-Json -Depth 5
     $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases" -Headers $headers -Method Post -Body ([System.Text.Encoding]::UTF8.GetBytes($payload)) -ContentType "application/json; charset=utf-8"
     Write-Host "已创建 Release：$($release.html_url)"
+}
+
+if ($SkipAssets) {
+    Write-Host ""
+    Write-Host "完成（-SkipAssets：未重传产物）：$($release.html_url)"
+    return
 }
 
 # ---- 上传产物（同名已存在则先删掉再传）----
