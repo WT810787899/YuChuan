@@ -30,6 +30,13 @@ pub const PEER_TIMEOUT_MS: u64 = 10_000;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 读循环的检查节拍（决定 stop / 超时的响应粒度）。
 const READ_TICK: Duration = Duration::from_millis(200);
+
+/// 单次 socket 写的超时。
+///
+/// 局域网里写一帧（≤256KB）是毫秒级；超过这个数说明对端已经不在读
+/// （冻结 / 断网 / 半开连接），继续阻塞只会把 hub 线程连同 UI 一起拖死。
+/// 宁可丢帧让停滞体检重发，也不能无限期挂住。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 半包缓冲上限：超过即认为对端异常（防内存滥用）。
 const MAX_PENDING: usize = 8 * 1024 * 1024;
 /// 拨号循环里等待连接结束的节拍。
@@ -199,6 +206,15 @@ impl Connection {
     ) -> io::Result<Self> {
         let addr = stream.peer_addr()?;
         stream.set_read_timeout(Some(READ_TICK))?;
+        // 写也必须带超时。
+        //
+        // 没有写超时的时候，对端进程被冻结 / 拔网线 / 半开连接会让
+        // write_all 永久阻塞：内核发送缓冲满了以后 write 就一直等对端 ACK。
+        // 而所有写都发生在 hub 线程（flush_pending，锁外），于是整个传输中枢
+        // 停在这一行 —— 事件不再处理、进度不再刷新、连取消都执行不了，
+        // UI 表现就是「进度条卡死、点取消也没反应」（用户反馈的形态）。
+        // 超时后 write 返回 WouldBlock/TimedOut，帧被丢弃，停滞体检接管。
+        stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
         // 局域网小消息：关掉 Nagle，避免 40ms 级延迟
         let _ = stream.set_nodelay(true);
 
@@ -264,8 +280,19 @@ impl Connection {
         let mut out = self.out.lock().map_err(|_| {
             io::Error::new(io::ErrorKind::Other, "session write lock poisoned")
         })?;
-        out.write_all(&frame)?;
-        out.flush()
+        // 写失败（含写超时）必须判死整条连接，不能只把错误往上报。
+        //
+        // 两个理由：
+        // ① write_all 可能只写出一帧的前半段，此后字节流已经错位 ——
+        //    对端会把后续帧头当成 payload 解析，连接在协议层面彻底失效；
+        // ② 留着一条写不进去的连接，上层会一直以为对端可达，重连与续传
+        //    都不会被触发（用户反馈的「卡死」正是这种半死连接）。
+        if let Err(e) = out.write_all(&frame).and_then(|_| out.flush()) {
+            self.shared.alive.store(false, Ordering::SeqCst);
+            let _ = out.shutdown(Shutdown::Both);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 发本机 hello（连接建立后双方都发，对端据此知道我们是谁）。
@@ -604,6 +631,19 @@ fn heartbeat_loop(out: Arc<Mutex<TcpStream>>, shared: Arc<Shared>, interval: Dur
         }
         let Ok(mut o) = out.lock() else { break };
         if o.write_all(&ping).is_err() || o.flush().is_err() {
+            // 心跳写失败 = socket 已经坏了（对端进程没了 / 网络断了 /
+            // 连接被中间设备重置）。
+            //
+            // 以前这里只 break：线程退出，但 shared.alive 仍是 true、也没有
+            // Disconnected 事件 —— 上层永远以为连接还活着，会话表里那一条
+            // 一直显示在线，重连逻辑不会被触发，卡住的发送也永远不会重启。
+            // 读线程靠 read 超时才发现，而按 B1-4 口径「静默」不判死，
+            // 于是整条链彻底静默：不报错、不重连、进度条永远不动。
+            // 写不进去的连接没有任何继续保留的意义，必须在这里显式判死。
+            shared.alive.store(false, Ordering::SeqCst);
+            // 主动 shutdown，把读线程从 read 里踢出来，让它立刻走
+            // Disconnected 收尾（而不是等下一个 READ_TICK）。
+            let _ = o.shutdown(Shutdown::Both);
             break;
         }
     }

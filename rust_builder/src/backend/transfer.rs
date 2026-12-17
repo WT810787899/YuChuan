@@ -5,12 +5,15 @@
 //! - [`SendSender`] / [`Receiver`]：**不碰网络**的文件驱动器 —— 发送方把文件切成
 //!   256KB 块产出帧，接收方落 `.part` 临时文件并回 ACK；两边由 api 层接到 TCP 帧上；
 //! - [`FileFingerprint`]：`(file_id, size, hash)` 指纹，不一致必须从头传（风险8）；
-//! - 哈希 blake3（快 + 流式读，风险16）；接收方**完成后整读一遍比对**，简单且
-//!   对「续传」天然正确（0..size 全量都在文件里）。
 //!
 //! 协议流程（PLAN §4）：
 //! `FILE_META → FILE_ACK(offset) → FILE_CHUNK×N → FILE_ACK×N → FILE_DONE(hash)//! → FILE_DONE(ok)`。
 //! 拒绝（磁盘不足/哈希不一致）走 `FILE_ACK.reason` 或 `FILE_DONE.error`。
+//!
+//! 校验强度：内容 id 用**采样哈希**（[`hash_file`]，5×256KB，成本与文件大小
+//! 无关）。整读校验在大文件上要几十秒，全部落在两端盯着进度条的时刻 ——
+//! 用户明确要求去掉。完整性改由 TCP + 分块 offset + `written == size` 保证，
+//! 对局域网传输足够。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -49,20 +52,96 @@ impl FileFingerprint {
     }
 }
 
-/// 流式计算文件 blake3（hex）。读 buffer 复用，峰值内存 = chunk 级别。
+/// 文件内容 id（blake3 hex）：**大文件只采样，不整读**。
+///
+/// 为什么不再整读（用户口径：「不要计算校验值了，遇到大文件太慢」）：
+/// 整读一遍 10GB 文件在机械盘上要几分钟、SSD 也要十几秒，而它发生在
+/// 两个用户都盯着进度条的时刻 —— 发送端在 `Sender::open`（进度条 0%），
+/// 接收端在 `on_done`（进度条 100% 却迟迟不结束）。
+///
+/// 这个 id 只承担两件事：① 发件箱去重键（同一文件不重复入队）；
+/// ② 接收端「同内容已收过」的查重键。两者都不需要密码学强度，只需要
+/// 「同一文件稳定、不同文件几乎不撞」。采样哈希正是这个量级：
+/// 成本恒定为 [SAMPLE_BLOCK] × [SAMPLE_POINTS] = 1MB，与文件大小无关，
+/// 1GB 与 100GB 一样快。
+///
+/// 完整性由别处保证，不靠它：传输本身是 TCP（不会错序/丢字节），
+/// 分块带 offset 校验，接收端按 `written == size` 判收全。真出现位翻转
+/// 属于硬件故障，采样哈希本来也防不住（它只看 1MB）。
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    if let Ok(cache) = HASH_CACHE.lock() {
+        if let Some(hit) = cache
+            .iter()
+            .find(|(p, l, m, _)| *l == len && *m == mtime && p.as_path() == path)
+        {
+            return Ok(hit.3.clone());
+        }
+    }
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE as usize];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+    // 版本前缀 + 长度先进哈希：不同长度永不撞，且换了算法能区分开。
+    hasher.update(b"lanchat-cid-v2");
+    hasher.update(&len.to_le_bytes());
+    if len <= SAMPLE_BLOCK * SAMPLE_POINTS as u64 {
+        // 小文件：整读（本来就只有几百 KB，没有省的意义）
+        let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE as usize];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        hasher.update(&buf[..n]);
+    } else {
+        // 大文件：只取固定几个采样窗口（头 / 四分位 / 尾），
+        // 成本恒定为 SAMPLE_BLOCK * SAMPLE_POINTS，与文件大小无关。
+        let mut buf = vec![0u8; SAMPLE_BLOCK as usize];
+        for i in 0..SAMPLE_POINTS {
+            // 第 0 个在头，最后一个贴着尾部，中间均匀分布
+            let offset = if i + 1 == SAMPLE_POINTS {
+                len - SAMPLE_BLOCK
+            } else {
+                (len - SAMPLE_BLOCK) * i as u64 / (SAMPLE_POINTS as u64 - 1)
+            };
+            file.seek(SeekFrom::Start(offset))?;
+            let n = read_full(&mut file, &mut buf)?;
+            hasher.update(&buf[..n]);
+        }
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    let hex = hasher.finalize().to_hex().to_string();
+    if let Ok(mut cache) = HASH_CACHE.lock() {
+        cache.retain(|(p, _, _, _)| p.as_path() != path);
+        cache.insert(0, (path.to_path_buf(), len, mtime, hex.clone()));
+        cache.truncate(HASH_CACHE_CAP);
+    }
+    Ok(hex)
 }
+
+/// 哈希缓存上限（条目）。发送队列深度远小于它，够用且不会无限涨。
+const HASH_CACHE_CAP: usize = 32;
+
+/// 采样窗口大小（每段 256KB，与 chunk 同量级，一次 seek 读满）。
+const SAMPLE_BLOCK: u64 = DEFAULT_CHUNK_SIZE as u64;
+
+/// 采样点数量：头 + 3 个均布 + 尾。
+///
+/// 取 5 而不是更多：每多一个点就多一次 seek（机械盘上 seek 比读慢），
+/// 而 5 段 × 256KB 已经覆盖「头尾 + 文件四等分处」，对误撞足够。
+const SAMPLE_POINTS: usize = 5;
+
+/// (路径, 长度, mtime_nanos, blake3 hex)。
+///
+/// 用 Vec 而不是 HashMap：Vec::new() 是 const，可以直接初始化 static。
+static HASH_CACHE: std::sync::Mutex<Vec<(PathBuf, u64, u64, String)>> =
+    std::sync::Mutex::new(Vec::new());
 
 // ------------------------------------------------------------
 // 运行时状态（沿用 T0.3 的 TransferState 契约）
@@ -364,6 +443,15 @@ impl Sender {
     /// 是否已经开始流式发送（发过 FILE_META）。
     pub fn has_started(&self) -> bool {
         self.meta_sent
+    }
+
+    /// 是否已把全部字节发完、正在等对端的 FILE_DONE 回执。
+    ///
+    /// 这个阶段**不会再有 ACK 进来**（ACK 是逐块回的），所以停滞体检必须
+    /// 用不同的判据：否则对端正在对大文件做整读哈希校验时（几 GB 的 sha
+    /// 可能几十秒），发送端会误判成「对端死了」而重启，白跑一轮。
+    pub fn is_awaiting_done(&self) -> bool {
+        self.done_sent && !self.complete && self.failed.is_none()
     }
 
     /// 断线重连后重启：重发 FILE_META 并从已确认点续传。
@@ -699,7 +787,12 @@ impl Receiver {
             let file = self.file.as_mut().expect("on_meta 后必有文件");
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(data)?;
-            file.flush()?;
+            // 这里**不能**每块 flush：Windows 上 File::flush 是
+            // FlushFileBuffers（强制落盘），256KB 一块 = 每块一次 fsync，
+            // 1GB 文件就是 4000 多次真实写盘；而这段代码跑在 HUB_STATE 锁内，
+            // 于是 transfer_status() 被磁盘 IO 拖住 —— UI 表现就是「进度条不动」
+            // （用户反馈的卡死）。数据写进页缓存即可，on_done 里的整读校验
+            // 会读到它；真正的持久化由关文件/rename 保证。
             self.written = end;
         }
         // offset < written：重复 chunk，只回当前确认位
@@ -711,6 +804,7 @@ impl Receiver {
     }
 
     /// 处理 FILE_DONE：整读比对哈希 → 原子改名；回 ok/error（T4.3）。
+    /// 处理 FILE_DONE：比对内容 id → 原子改名；回 ok/error（T4.3）。
     pub fn on_done(&mut self, done: &FileDonePayload) -> std::io::Result<FileDonePayload> {
         let meta = self
             .meta
@@ -738,6 +832,8 @@ impl Receiver {
         }
 
         // 关句柄后整读比对（续传场景也天然覆盖 0..size 全量）
+        // 这里比对的是**采样**内容 id（[hash_file]，固定 1MB 读），不是整读。
+        // 续传场景天然正确：.part 已是完整文件，采样点位置与源文件一一对应。
         let part = self.part.clone().expect("on_meta 后必有 part");
         drop(self.file.take());
         let actual = hash_file(&part)?;
@@ -794,6 +890,66 @@ mod tests {
         let p = dir.join(name);
         fs::write(&p, bytes).unwrap();
         p
+    }
+
+    /// 采样内容 id 的核心契约（用户口径：「不要计算校验值了，大文件太慢」）：
+    /// ① 大文件只读固定窗口，成本与文件大小无关；
+    /// ② 同一文件稳定（发件箱去重键靠它）；
+    /// ③ 头/中/尾任一处不同都能分辨出来（不能只看头几 MB）。
+    #[test]
+    fn sampled_content_id_is_cheap_stable_and_discriminating() {
+        let dir = temp_dir("sample_cid");
+        // 8MB 文件：超过 5×256KB 采样上限，走采样分支
+        let size = 8 * 1024 * 1024usize;
+        let mut big = vec![0u8; size];
+        for (i, b) in big.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        let a = write_file(&dir, "a.bin", &big);
+        let a2 = write_file(&dir, "a-copy.bin", &big); // 同内容不同路径
+        assert_eq!(
+            hash_file(&a).unwrap(),
+            hash_file(&a2).unwrap(),
+            "同一内容必须得到同一个 id（与路径无关，发件箱去重键靠它）"
+        );
+
+        // 尾部改一个字节：只采样头部是发现不了的，采样点必须覆盖到尾部
+        let mut tail_changed = big.clone();
+        tail_changed[size - 10] ^= 0xFF;
+        let b = write_file(&dir, "b.bin", &tail_changed);
+        assert_ne!(
+            hash_file(&a).unwrap(),
+            hash_file(&b).unwrap(),
+            "尾部差异必须能分辨（采样点要覆盖到文件末尾）"
+        );
+
+        // 中部改一个字节
+        let mut mid_changed = big.clone();
+        mid_changed[size / 2] ^= 0xFF;
+        let c = write_file(&dir, "c.bin", &mid_changed);
+        assert_ne!(
+            hash_file(&a).unwrap(),
+            hash_file(&c).unwrap(),
+            "中部差异必须能分辨"
+        );
+
+        // 长度不同必须不同（长度已进哈希前缀）
+        let d = write_file(&dir, "d.bin", &big[..size - 1]);
+        assert_ne!(hash_file(&a).unwrap(), hash_file(&d).unwrap());
+
+        // 成本：64MB 文件也只读 5×256KB。用耗时做粗判（<1s），
+        // 整读 64MB 在慢盘上远超这个量级。
+        let mut huge = vec![7u8; 64 * 1024 * 1024];
+        huge[0] = 1;
+        let e = write_file(&dir, "e.bin", &huge);
+        let t0 = std::time::Instant::now();
+        let _ = hash_file(&e).unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "64MB 文件的内容 id 必须是常量成本，实际耗时 {:?}",
+            t0.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 数据样本：可辨识的伪随机内容（不用 rand，避免新依赖）。

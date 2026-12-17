@@ -1041,6 +1041,9 @@ pub fn chat_outbox_enqueue_file(
 ///
 /// 计算成本：整读一遍文件（流式，128KB buffer），大文件可能耗时数百毫秒，
 /// 调用方应在异步上下文里调（不要 `#[frb(sync)]`）。
+/// 计算成本：**与文件大小无关**（大文件只采样 5×256KB，见
+/// `backend::transfer::hash_file`）。同步调用也不会卡 UI，但仍保持 async
+/// 以免未来换实现时破坏调用方的假设。
 pub fn chat_file_content_id(path: String) -> anyhow::Result<String> {
     let p = std::path::PathBuf::from(&path);
     if !p.is_file() {

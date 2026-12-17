@@ -28,6 +28,35 @@ use crate::backend::transfer::{Receiver, SendAction, Sender};
 static HUB_STATE: Mutex<Option<HubState>> = Mutex::new(None);
 static HUB_ALIVE: AtomicBool = AtomicBool::new(false);
 
+/// hub 的体检节拍：即使一个事件都没有，也要周期性醒来查停滞。
+const HUB_TICK: Duration = Duration::from_millis(500);
+
+/// 发送端多久没收到任何 ACK 就算「停滞」。
+///
+/// 取值依据：心跳 3s、对端静默阈值 10s。ACK 是每块都回的（chunk 256KB），
+/// 局域网里正常间隔是毫秒级；连续 8s 一个 ACK 都没有，只可能是对端不在了
+/// （冻结 / 断网 / 半开连接），不是慢。
+const ACK_STALL_MS: u64 = 8_000;
+
+/// 停滞重试上限。每次重试都重发 FILE_META 从已确认点续传；
+/// 连试 3 次仍无进展就判失败，把决定权交回 UI（用户可以点重试）。
+/// 无上限的话一个死对端会让发送永远「转圈」——那正是用户反馈的形态。
+const MAX_ACK_RETRIES: u32 = 3;
+
+/// 「字节已发完、等对端回执」阶段的判死窗口。
+///
+/// 比 [ACK_STALL_MS] 宽得多：对端这时在整读文件算 blake3（几 GB 要几十秒），
+/// 期间一个字节都不会回来。窗口太窄会把正常的大文件校验误判成停滞。
+const DONE_STALL_MS: u64 = 120_000;
+
+/// 接收方向多久没有 chunk 才判「对方不会再来了」。
+///
+/// 必须比 [ACK_STALL_MS] 宽得多：发送端**暂停**时一个 chunk 都不发，
+/// 而暂停可能持续很久（用户去干别的了）。协议里没有 PAUSE 帧，接收端
+/// 无法区分「对方暂停了」和「对方死了」，只能靠时间窗口保守判断。
+/// 90s 内没有任何字节 = 基本可以认定对端不在了。
+const RECV_STALL_MS: u64 = 90_000;
+
 /// 传输方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferDir {
@@ -60,11 +89,26 @@ pub struct TransferStatusDto {
 struct SendJob {
     sender: Sender,
     peer_id: String,
+    /// 最近一次「进度真的推进」的时刻（收到 ACK）。
+    ///
+    /// 停滞判定必须看 ACK 而不是看「有没有发出帧」：TCP 写成功不代表
+    /// 对端收到，对端进程被冻结 / 网络中断 / 半开连接时 write 照样返回 Ok，
+    /// 帧沉进内核缓冲区就没了，发送端永远等不到 ACK，进度条永久停在
+    /// 某个百分比（用户反馈的「卡死」）。
+    last_progress: Instant,
+    /// 因停滞而重启的次数；超过 [MAX_ACK_RETRIES] 判失败，交给 UI 重试。
+    retries: u32,
 }
 
 struct RecvJob {
     receiver: Receiver,
     name: String,
+    /// 最近一次收到该接收的字节的时刻。
+    ///
+    /// 接收端同样会「卡死」：发送端进程被冻结后一个 chunk 都进不来，
+    /// 而 recv job 会一直挂在 hub.recvs 里，.part 占着磁盘，
+    /// UI 那条入站气泡的进度条也永远停在原地。必须能判死并清理。
+    last_chunk: Instant,
 }
 
 /// 待发帧：(peer_id, 帧类型, payload)。
@@ -147,7 +191,19 @@ pub fn ensure_hub() -> anyhow::Result<()> {
 }
 
 fn hub_loop(rx: MpscReceiver<SessionEvent>) {
-    while let Ok(event) = rx.recv() {
+    // 这里**必须**用 recv_timeout 而不是 recv。
+    //
+    // 只等事件的话，一旦对端不再回任何帧（进程被系统冻结、Wi-Fi 掉线、
+    // 半开连接），就再也不会有事件进来 —— 停滞的 sender 没有任何机会被
+    // 发现，进度条永久停住（用户反馈的「卡死」正是这个形态：不是报错，
+    // 是永远不动）。带节拍的收件让 hub 自己有能力定期体检。
+    loop {
+        let event = match rx.recv_timeout(HUB_TICK) {
+            Ok(e) => Some(e),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            // 发送端全没了 = 桥被销毁，收尾退出。
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         let pending = {
             let mut guard = match HUB_STATE.lock() {
                 Ok(g) => g,
@@ -155,7 +211,11 @@ fn hub_loop(rx: MpscReceiver<SessionEvent>) {
             };
             // 锁保证独占：同一时刻只有一个路径能拿到 &mut HubState
             let Some(hub) = guard.as_mut() else { break };
-            handle_event(hub, event);
+            if let Some(event) = event {
+                handle_event(hub, event);
+            }
+            // 每个节拍都体检一次：停滞的发送要重发 / 判死。
+            tick_stalled_sends(hub);
             // 处理完把待发帧取走——真正的 socket 写放到锁外。
             std::mem::take(&mut hub.pending_sends)
         };
@@ -210,6 +270,7 @@ fn handle_event(hub: &mut HubState, event: SessionEvent) {
                         peer_id.clone(),
                         RecvJob {
                             receiver: recv,
+                            last_chunk: Instant::now(),
                             name: hub
                                 .recent
                                 .iter()
@@ -301,6 +362,7 @@ fn handle_event(hub: &mut HubState, event: SessionEvent) {
             data,
         } => {
             if let Some(job) = hub.recvs.get_mut(&peer_id) {
+                job.last_chunk = Instant::now();
                 match job.receiver.on_chunk(offset, &data) {
                     Ok(ack) => queue_ack(hub, &peer_id, &ack),
                     Err(e) => {
@@ -321,6 +383,11 @@ fn handle_event(hub: &mut HubState, event: SessionEvent) {
             let Some(mut job) = hub.sends.remove(&file_id) else {
                 return;
             };
+            // 收到 ACK = 对端还活着，停滞计时与重试计数一起归零。
+            // 不归零的话「断线重连 → 续传成功」之后，一次小抖动就会
+            // 立刻把 retries 顶到上限、判成失败。
+            job.last_progress = Instant::now();
+            job.retries = 0;
             let mut done = false;
             let outcome = match job.sender.on_ack(&ack) {
                 Some(SendAction::Failed { reason }) => {
@@ -556,6 +623,121 @@ fn complete_send(hub: &mut HubState, peer_id: &str, file_id: &str) {
         }
     }
 }
+
+/// hub 的定期体检：把「对端不再回 ACK」的发送从永久停滞里救出来。
+///
+/// 为什么必须有它 —— 用户反馈「进度条卡死、永远不动」的完整根因链：
+///
+/// 1. 发送端推进**只**靠 FILE_ACK 驱动（drain_sender 每轮最多放 2 帧，
+///    其余等 ACK 到达后继续）；
+/// 2. 对端进程被系统冻结 / Wi-Fi 掉线 / 半开连接时，socket 写**仍然返回 Ok**
+///    —— 帧进了内核发送缓冲就沉底了，本机收不到任何后续事件；
+/// 3. 原来的 hub 只在「事件到达」时才醒（rx.recv()），没有事件就永远不醒，
+///    于是这条发送既不会重发、也不会失败，进度条**既不前进也不报错**。
+///
+/// 现在 hub 每 HUB_TICK 醒一次：发现「已开流 + 超过 ACK_STALL_MS 没有任何
+/// ACK」就重发 FILE_META 从已确认点续传；连续 MAX_ACK_RETRIES 次仍无进展
+/// 才判失败并把决定权交回 UI（用户可点重试）。绝不允许无限期转圈。
+fn tick_stalled_sends(hub: &mut HubState) {
+    // 接收方向的停滞：对端进程被冻结 / 掉线后一个 chunk 都进不来，
+    // 半截 .part 一直占着磁盘、入站气泡的进度条永远停在原地。
+    // 这里按 RECV_STALL_MS 判死并清理（abort 会删 .part 与 sidecar），
+    // 让 UI 能看到一条明确的失败而不是无限等待。
+    let stale_recv: Vec<String> = hub
+        .recvs
+        .iter()
+        .filter(|(_, j)| j.last_chunk.elapsed() >= Duration::from_millis(RECV_STALL_MS))
+        .map(|(p, _)| p.clone())
+        .collect();
+    for peer_id in stale_recv {
+        let Some(mut job) = hub.recvs.remove(&peer_id) else {
+            continue;
+        };
+        let file_id = job
+            .receiver
+            .meta()
+            .map(|m| m.file_id.clone())
+            .unwrap_or_default();
+        let size = job.receiver.meta().map(|m| m.size).unwrap_or(0);
+        let written = job.receiver.written();
+        job.receiver.abort();
+        hub.push_finished(TransferStatusDto {
+            file_id,
+            peer_id,
+            name: job.name.clone(),
+            dir: TransferDir::Receive,
+            size,
+            transferred: written,
+            finished: true,
+            failed: true,
+            cancelled: false,
+            error: Some("接收停滞：对方长时间没有数据，请重发".to_string()),
+            paused: false,
+        });
+    }
+    let mut restart_ids: Vec<String> = Vec::new();
+    let mut fail_ids: Vec<String> = Vec::new();
+    for (id, job) in hub.sends.iter_mut() {
+        if job.sender.is_paused() || !job.sender.has_started() {
+            // 暂停是用户意图；没开流是还在同 peer 的串行队列里排队。
+            // 两者都不是停滞 —— 刷新时间戳，真正开始时从当下重新计时。
+            job.last_progress = Instant::now();
+            continue;
+        }
+        if job.last_progress.elapsed() < Duration::from_millis(ACK_STALL_MS) {
+            continue;
+        }
+        // 等 FILE_DONE 回执的阶段不会再有 ACK：对端可能正在整读哈希校验
+        // （几 GB 要几十秒）。这个阶段只给一个更宽的判死窗口，**不重启** ——
+        // 重启会重发 FILE_META，而对端此时已把文件改名收尾，反而制造
+        // 一次多余的接收。
+        if job.sender.is_awaiting_done() {
+            if job.last_progress.elapsed() < Duration::from_millis(DONE_STALL_MS) {
+                continue;
+            }
+            fail_ids.push(id.clone());
+            continue;
+        }
+        if job.retries >= MAX_ACK_RETRIES {
+            fail_ids.push(id.clone());
+        } else {
+            // restart 会把 sent 退回 acked，重发的 FILE_META 让对端从它
+            // 自己的续传点回 ACK —— 断线期间丢掉的那段因此能补上。
+            job.sender.restart();
+            job.retries += 1;
+            job.last_progress = Instant::now();
+            restart_ids.push(id.clone());
+        }
+    }
+    for id in fail_ids {
+        let Some(job) = hub.sends.remove(&id) else {
+            continue;
+        };
+        let peer_id = job.peer_id.clone();
+        hub.push_finished(send_status(
+            &job,
+            Some("传输停滞：对端长时间无响应，请重试".to_string()),
+        ));
+        complete_send(hub, &peer_id, &id);
+    }
+    for id in restart_ids {
+        // 只有占着该 peer 流式槽位的任务才能真正发帧；排队中的等轮到时
+        // 自然会被 complete_send 启动（它的 last_progress 已被刷新）。
+        if !hub.active_send.values().any(|v| v == &id) {
+            continue;
+        }
+        let Some(mut job) = hub.sends.remove(&id) else {
+            continue;
+        };
+        match drain_sender(hub, &mut job) {
+            Some(status) => hub.push_finished(status),
+            None => {
+                hub.sends.insert(id, job);
+            }
+        }
+    }
+}
+
 /// 收件目录（数据目录/chat/downloads）。
 fn receive_dir() -> PathBuf {
     crate::backend::storage::MessageStore::default_download_dir()
@@ -618,6 +800,8 @@ pub fn transfer_send(peer_id: String, path: String) -> anyhow::Result<TransferSt
             SendJob {
                 sender,
                 peer_id: peer_id.clone(),
+                last_progress: Instant::now(),
+                retries: 0,
             },
         );
         let mut job = hub.sends.remove(&file_id).expect("刚插入");
@@ -898,6 +1082,7 @@ mod tests {
     use crate::api::chat::lookup_received_hash;
     use crate::backend::protocol::FileMetaPayload;
     use crate::backend::transfer::Receiver;
+    use crate::backend::transfer::PART_SUFFIX;
     use std::time::Instant;
 
     /// 与 backend::transfer 测试同款的确定性样本：不用 rand，避免新依赖。
@@ -1206,6 +1391,144 @@ mod tests {
             Some("record.pdf".to_string()),
             "收全文件后 Rust 必须落库 hash_hex（重启后查重闸才放不了重复文件）"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 独立 temp 目录（带 pid，避免并行测试互踩）。
+    /// 停滞体检①：已开流但长时间没有任何 ACK → 必须重发 FILE_META 续传，
+    /// 而不是永远停在原地（用户反馈「进度条卡死」的核心回归）。
+    #[test]
+    fn stalled_send_is_restarted_not_frozen() {
+        let dir = temp_dir_for("stall_restart");
+        let payload = sample(4096);
+        let src = write_sample(&dir, "big.bin", &payload);
+        let (mut sender, _meta) = Sender::open(&src, "fid-stall", "me").expect("open");
+        // 走一步 next_action 让 meta_sent=true（= 已开流）
+        match sender.next_action().expect("next_action") {
+            SendAction::Frame { kind, .. } => assert_eq!(kind, FrameType::FileMeta),
+            other => panic!("首个动作应是 FILE_META，实际 {other:?}"),
+        }
+
+        let mut hub = HubState::default();
+        hub.sends.insert(
+            "fid-stall".into(),
+            SendJob {
+                sender,
+                peer_id: "peer-a".into(),
+                // 模拟「对端早就没回 ACK 了」
+                last_progress: Instant::now() - Duration::from_secs(30),
+                retries: 0,
+            },
+        );
+        hub.active_send.insert("peer-a".into(), "fid-stall".into());
+
+        tick_stalled_sends(&mut hub);
+
+        let job = hub.sends.get("fid-stall").expect("任务必须还在（只是重启）");
+        assert_eq!(job.retries, 1, "停滞一次应记一次重试");
+        // restart 之后 tick 里会立刻驱动一轮，所以 has_started 又变回 true；
+        // 真正要钉的是「重发了 FILE_META」——那是续传的入口帧。
+        assert!(
+            hub.pending_sends
+                .iter()
+                .any(|(_, kind, _)| *kind == FrameType::FileMeta),
+            "停滞重启必须重发 FILE_META（否则对端永远不知道要续传）"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 停滞体检②：重试用尽仍无进展 → 必须判失败，绝不允许无限期转圈。
+    #[test]
+    fn stalled_send_fails_after_retries_exhausted() {
+        let dir = temp_dir_for("stall_fail");
+        let payload = sample(4096);
+        let src = write_sample(&dir, "big.bin", &payload);
+        let (mut sender, _meta) = Sender::open(&src, "fid-dead", "me").expect("open");
+        let _ = sender.next_action().expect("next_action");
+
+        let mut hub = HubState::default();
+        hub.sends.insert(
+            "fid-dead".into(),
+            SendJob {
+                sender,
+                peer_id: "peer-a".into(),
+                last_progress: Instant::now() - Duration::from_secs(30),
+                retries: MAX_ACK_RETRIES,
+            },
+        );
+        hub.active_send.insert("peer-a".into(), "fid-dead".into());
+
+        tick_stalled_sends(&mut hub);
+
+        assert!(
+            hub.sends.is_empty(),
+            "重试耗尽的发送必须从队列里移除（不能永远转圈）"
+        );
+        assert!(
+            hub.active_send.is_empty(),
+            "失败必须释放该 peer 的流式槽位，否则后续文件永远排队"
+        );
+        let st = hub
+            .recent
+            .iter()
+            .find(|s| s.file_id == "fid-dead")
+            .expect("必须推一条失败快照给 UI");
+        assert!(st.finished && st.failed, "快照应是 finished+failed");
+        assert!(
+            st.error.as_deref().unwrap_or("").contains("停滞"),
+            "失败原因要说清是停滞（用户才知道该点重试）：{:?}",
+            st.error
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 停滞体检③：接收方向长时间没有 chunk → 判死并删掉半截 .part。
+    /// 不清理的话磁盘上会永久留着无主的 .part，入站气泡也永远停在某个百分比。
+    #[test]
+    fn stalled_receive_is_aborted_and_part_removed() {
+        let dir = temp_dir_for("stall_recv");
+        let payload = sample(4096);
+        let src = write_sample(&dir, "src.bin", &payload);
+        let real_hash = crate::backend::transfer::hash_file(&src).expect("hash");
+        let recv_dir = dir.join("downloads");
+        std::fs::create_dir_all(&recv_dir).unwrap();
+
+        let mut receiver = Receiver::new(recv_dir.clone());
+        receiver
+            .on_meta(FileMetaPayload {
+                file_id: "fid-recv".into(),
+                sender_id: "peer-a".into(),
+                name: "half.bin".into(),
+                size: payload.len() as u64,
+                chunk_size: 1024,
+                hash_hex: real_hash,
+                resume_offset: 0,
+            })
+            .expect("on_meta");
+        receiver.on_chunk(0, &payload[..1024]).expect("on_chunk");
+        let part = recv_dir.join(format!("half.bin{PART_SUFFIX}"));
+        assert!(part.exists(), "测试前置：应已生成半截 .part");
+
+        let mut hub = HubState::default();
+        hub.recvs.insert(
+            "peer-a".into(),
+            RecvJob {
+                receiver,
+                name: "half.bin".into(),
+                last_chunk: Instant::now() - Duration::from_secs(120),
+            },
+        );
+
+        tick_stalled_sends(&mut hub);
+
+        assert!(hub.recvs.is_empty(), "停滞的接收必须被移除");
+        assert!(!part.exists(), "必须删掉半截 .part（否则磁盘上留无主残片）");
+        let st = hub
+            .recent
+            .iter()
+            .find(|s| s.file_id == "fid-recv")
+            .expect("必须推一条失败快照给 UI");
+        assert!(st.failed, "接收停滞应报失败而不是静默消失");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
