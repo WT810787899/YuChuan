@@ -12,8 +12,12 @@ import 'package:window_manager/window_manager.dart';
 
 import 'appearance.dart';
 import 'app_state.dart';
+import 'services/app_paths.dart';
+import 'services/launch_paths.dart';
 import 'services/platform_channel.dart';
+import 'services/share_spool.dart';
 import 'services/single_instance.dart';
+import 'services/single_instance_lock.dart';
 import 'ui/chat_list.dart';
 import 'ui/device_icons.dart';
 import 'ui/chat_page.dart';
@@ -23,6 +27,7 @@ import 'ui/onboarding_page.dart';
 import 'ui/osd_toast.dart';
 import 'ui/pairing_dialog.dart';
 import 'ui/settings_page.dart';
+import 'ui/share_target_dialog.dart';
 import 'ui/title_bar.dart';
 import 'services/transfer_service.dart';
 
@@ -37,16 +42,68 @@ Future<void> main([List<String> args = const []]) async {
   // set_dart_entrypoint_arguments 投递到 main 入口。
   // Platform.executableArguments 只有 VM 标志位，读不到文件 —— 踩过坑。
   AppState.launchArgs = args;
+  // 便携：Windows 数据全部落在 `<exe目录>\\cache`。首次运行把旧版
+  // %APPDATA%\\YuChuan 里的聊天记录/联系人搬过来，用户升级不丢历史。
+  AppPaths.migrateLegacyIfNeeded();
   // Windows 尽力交接：右键菜单拉起的进程先问运行中的实例要不要接手
   // 文件清单，接手成功就退出 —— 不做强制单实例，连不上就照常启动。
   // 放在最前面：成功时跳过窗口/桥初始化，退出得干净利落。
   if (Platform.isWindows) {
-    final files =
-        args.where((a) => !a.startsWith('-') && File(a).existsSync()).toList();
-    SingleInstance.log('boot entrypoint=$args files=$files');
-    if (files.isNotEmpty &&
-        await SingleInstance.handoffToRunningInstance(files)) {
-      exit(0);
+    // **文件夹也算待发送项。**
+    //
+    // 以前只认 `File(a).existsSync()`：文件夹的 existsSync 是 false，于是
+    // `雨传.exe D:\某个文件夹` 被当成「没有文件参数」→ 非主实例走
+    // 「用户就是想多开」分支 → 又弹一个窗口。这正是「发文件夹会弹新窗口」。
+    final files = LaunchPaths.existingItems(args);
+    SingleInstance.log('boot entrypoint=$args items=$files');
+    // 抢主实例：Shell 一次发送可能拉起多个进程（多选时是每个文件一个），
+    // 只有抢到的那个负责开窗口、起服务，其余把文件交接过去后立刻退出。
+    //
+    // 用**命名互斥体**而不是文件锁：文件锁依赖「锁区间非空 + 文件可写」，
+    // 空文件上等于没锁、程序目录只读时直接抛异常 —— 两种情况下每个进程都
+    // 自认主实例，那正是「右键发一个文件也弹好几个窗口」的根因。
+    final primary = SingleInstanceLock.acquire();
+    SingleInstance.log('boot primary=$primary');
+    // **抢到锁就立刻起控制服务**，不等 Rust/UI 初始化。
+    //
+    // 这一步是「单文件也会弹多个窗口」的修复点：控制服务的监听端口要写进
+    // instance.json，别的进程才能交接。以前它放在 main 末尾（Rust 桥接、
+    // 发现服务之后），初始化要好几秒，Shell 同时拉起的兄弟进程等不到就
+    // 各自开窗口了。现在端口在第一毫秒就落地。
+    if (!primary) {
+      // 已经有主实例在跑（窗口也是它开的）。
+      if (files.isNotEmpty) {
+        // 有文件要发 → **写进磁盘清单然后退出**，不开窗口。
+        //
+        // 不再走 TCP 交接：那条路要求主实例此刻已经把控制服务起好、UI 也
+        // 就绪，中途任何一步不顺（还在初始化、面板正开着、清单刚被清过）
+        // 都会让交接结果落空，表现为「露文件」。写清单没有这些前提 ——
+        // 主实例什么时候读都行。
+        final ok = ShareSpool.append(files);
+        SingleInstance.log('boot spool-append ok=$ok files=$files');
+        // **但主实例可能其实不在。**
+        //
+        // 主实例判定出错（互斥体误判、进程刚崩、instance.json 是死的）时，
+        // 这里写清单再退出就等于把文件扔进一个没人读的抽屉 —— 用户点了
+        // 右键发送，窗口不开、面板不弹，**什么反应都没有**。
+        //
+        // 所以等一小会儿确认清单被取走；没人取就自己接手开窗口。
+        if (ok && _waitSpoolConsumed(files.length)) {
+          SingleInstance.log('boot spool consumed by primary -> exit');
+          exit(0);
+        }
+        SingleInstance.log('boot spool NOT consumed -> become primary');
+        // 清单没人取：把抢锁结果翻成主实例，走正常启动流程自己处理。
+        // 文件已经在清单里了，下面 _consumeShare 会读到，不会丢。
+        SingleInstanceLock.forcePrimary();
+        unawaited(SingleInstance.startControlServer(
+            onShare: AppState.instance.injectShared));
+      }
+      // 没有文件 = 用户就是想多开一个窗口 → 照常启动，只是不起控制服务。
+    } else {
+      // 没有主实例 → 本进程是第一个，走正常流程。
+      unawaited(SingleInstance.startControlServer(
+          onShare: AppState.instance.injectShared));
     }
   }
   // Windows/Linux 无边框窗口：先配好样式，但**不要在首帧前 show()**
@@ -65,11 +122,14 @@ Future<void> main([List<String> args = const []]) async {
       ..writeln('=== FlutterError ===')
       ..writeln(details.exception)
       ..writeln(details.stack);
-    try {
-      final dir = Platform.environment['TEMP'] ?? '.';
-      File('$dir\\yuchuan_ui_error.txt')
-          .writeAsStringSync(buf.toString(), mode: FileMode.append);
-    } catch (_) {}
+    // 诊断关闭（默认）→ 不落盘；仍然交给框架正常上报（控制台/调试器）。
+    final dir = AppPaths.diagDir(AppPaths.windowsRoot());
+    if (dir != null) {
+      try {
+        File('$dir${Platform.pathSeparator}yuchuan_ui_error.txt')
+            .writeAsStringSync(buf.toString(), mode: FileMode.append);
+      } catch (_) {}
+    }
     FlutterError.presentError(details);
   };
   try {
@@ -111,12 +171,7 @@ Future<void> main([List<String> args = const []]) async {
       Timer(Duration(seconds: seconds), _appendDiscoveryDiag);
     }
   }
-  // Windows：起单实例控制服务，接收其他进程右键分享交接来的文件
-  if (Platform.isWindows) {
-    SingleInstance.log('startControlServer requested');
-    unawaited(SingleInstance.startControlServer(
-        onShare: AppState.instance.injectShared));
-  }
+  // 控制服务已在抢到主锁后立即启动（见 main 开头）：这里不再重复起。
   runApp(const YuChuanApp());
   // 主题/系统亮度变化 → 同步深浅色各自的外观参数（双端都要）
   themeModeNotifier.addListener(_syncSystemBarStyle);
@@ -145,6 +200,21 @@ Future<void> main([List<String> args = const []]) async {
       await windowManager.focus();
     });
   }
+}
+
+/// 等主实例把磁盘清单取走；超时返回 false（说明没有活的主实例在消费）。
+///
+/// 兄弟进程写完清单不能一走了之：主实例判定一旦出错（互斥体误判、进程
+/// 刚崩、instance.json 是死的），写进去的文件就永远躺在磁盘上没人读，
+/// 用户看到的是「右键发送毫无反应」。等一小会儿，没人取就自己接手。
+bool _waitSpoolConsumed(int expectedFiles) {
+  final deadline = DateTime.now().add(const Duration(milliseconds: 2500));
+  while (DateTime.now().isBefore(deadline)) {
+    // 清单被取走（takeAll 会把文件 rename 走）→ 剩余数小于我们写入的量
+    if (ShareSpool.pendingCount() < expectedFiles) return true;
+    sleep(const Duration(milliseconds: 120));
+  }
+  return false;
 }
 
 /// T1.3 诊断：把发现服务真实端口 / 组播状态 / 邻居数追加到启动诊断文件，
@@ -187,7 +257,7 @@ ExternalLibrary? _externalLibrary() {
 void _writeStartupDiag() {
   final ping = rustBridgeOk ? rust_simple.pingPlatform() : 'bridge-not-ready';
   _writeDiag(
-    'app=雨传 YuChuan v1.0.0\n'
+    'app=雨传 YuChuan v1.1.0\n'
     'time=${DateTime.now().toIso8601String()}\n'
     'bridge=${rustBridgeOk ? 'ok' : 'failed'}\n'
     'rust_platform=$ping\n'
@@ -200,12 +270,13 @@ void _writeStartupDiag() {
 
 /// 写诊断文件：固定名（最后一次写入者胜出）+ 按 pid 区分（同机多实例联调）。
 void _writeDiag(String text, FileMode mode) {
+  // 诊断关闭（默认）→ 不写。以前这里回落到 %TEMP%，等于关不掉。
+  final dir = AppPaths.diagDir(AppPaths.windowsRoot());
+  if (dir == null) return;
   try {
-    final dir =
-        Platform.environment['TEMP'] ?? Platform.environment['TMP'] ?? '.';
     for (final path in [
-      '$dir\\yuchuan_startup_diag.txt',
-      '$dir\\yuchuan_startup_diag_$pid.txt',
+      '$dir${Platform.pathSeparator}yuchuan_startup_diag.txt',
+      '$dir${Platform.pathSeparator}yuchuan_startup_diag_$pid.txt',
     ]) {
       File(path).writeAsStringSync(text, mode: mode);
     }
@@ -442,6 +513,31 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
   bool _shareFlowBusy = false;
   int _seenShareSeq = 0;
 
+  /// 交接合并窗口。
+  ///
+  /// 资源管理器多选文件发送时，Shell 为**每个文件各起一个进程**，它们会
+  /// 一个接一个把文件交接给主实例。如果收到第一个就立刻弹面板/立刻发送，
+  /// 后面几个文件只能落到「已经关掉的面板」上 —— 用户看到的就是
+  /// 「怎么发送都只有一个文件」。
+  ///
+  /// 所以收到交接后不立即处理，等这份 timer 静默 600ms（最后一批到齐）
+  /// 再走一次完整的分享流程。
+  Timer? _shareMergeTimer;
+
+  /// 合并窗口到点时分享流程还在跑（面板开着 / 正在发送）：
+  /// 标记一下，等这一轮结束再收一次，别把新到的文件丢掉。
+  bool _shareFlushPending = false;
+
+  /// 用户刚点了「取消」：到这个时刻之前不再自动弹面板。
+  ///
+  /// 取消的语义是「这一批我不发了」。可兄弟进程还在陆续往清单里写，
+  /// 一取消就检测到新文件、又弹一个面板 —— 用户按几次取消就弹几次，
+  /// 面板关不掉。这个窗口让在路上的写入先落地再一起丢掉。
+  DateTime? _shareSuppressedUntil;
+
+  /// 取消后的抑制时长：兄弟进程写清单实测在百毫秒级，留足余量。
+  static const Duration _shareSuppressWindow = Duration(seconds: 3);
+
   /// 进入后台的时刻。回前台时用它算「离开了多久」，决定要不要做掉线自愈：
   /// 只有离开时间 ≥ 对端判超时的阈值，对端才可能已经把我断开（B1-4）。
   DateTime? _backgroundedAt;
@@ -459,14 +555,24 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     // 其他应用分享进来：启动时取一次（安卓）。
     // 记住 timer 并在 dispose 里取消 —— 不然测试结束时还挂着 pending timer。
     WidgetsBinding.instance.addObserver(this);
+    // 启动时先取一次（安卓分享 / 主实例自己的启动参数）。
+    //
+    // 走合并窗口而不是直接 _consumeShare：Windows 多选文件时，主实例自己
+    // 只带第一个文件的参数，其余文件随后由兄弟进程交接进来。直接处理会让
+    // 面板先只显示一个文件、把后面几个挤到第二轮 —— 那就是用户看到的
+    // 「怎么发送都只有一个文件」。
     _shareBootTimer = Timer(const Duration(milliseconds: 800), () {
-      if (mounted) _consumeShare();
+      if (mounted) _scheduleShareFlush();
     });
+    // 磁盘清单轮询：兄弟实例把文件写进去就走了，主实例靠这个发现它们。
+    _startSpoolPolling();
   }
 
   @override
   void dispose() {
     _shareBootTimer?.cancel();
+    _shareMergeTimer?.cancel();
+    _spoolTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     state.removeListener(_onState);
     super.dispose();
@@ -492,20 +598,100 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     }
   }
 
+  /// 排一次「合并窗口后的分享处理」。
+  ///
+  /// 多选文件右键发送时兄弟进程会连续注入，每来一次就重置计时；
+  /// 静默 [_shareMergeDelay] 后视为到齐，再走一次完整流程。
+  void _scheduleShareFlush() {
+    _shareMergeTimer?.cancel();
+    _shareMergeTimer = Timer(_shareMergeDelay, () {
+      if (!mounted) return;
+      if (_shareFlowBusy) {
+        // 面板开着或正在发送：等这一轮收尾再补一次
+        _shareFlushPending = true;
+        return;
+      }
+      _consumeShare();
+    });
+  }
+
+  /// 合并窗口：兄弟进程交接间隔实测在百毫秒级，留足余量。
+  static const Duration _shareMergeDelay = Duration(milliseconds: 1200);
+
+  /// 清单轮询定时器（见 [_pollSpool]）。
+  Timer? _spoolTimer;
+
+  /// 清单轮询间隔。
+  ///
+  /// 兄弟进程写清单是一次极小的本地写，读一次也就几微秒，500ms 的轮询
+  /// 对 CPU 毫无压力；对用户来说「右键发送 → 面板里出现全部文件」的延迟
+  /// 上限就是这 500ms，感知不到。
+  static const Duration _spoolPollInterval = Duration(milliseconds: 500);
+
+  /// 轮询磁盘清单：有文件就取走并塞进待发送队列。
+  ///
+  /// 这是「露文件」的根治点。清单是磁盘上的事实，不依赖主实例此刻是否
+  /// 就绪、面板是否开着、上一轮是否刚清过内存 —— 只要兄弟进程写进去了，
+  /// 这里一定会读到。
+  ///
+  /// 三个时机的行为都由这一条驱动：
+  /// - 选人面板开着 → [AppState.injectShared] 追加，面板监听后实时刷新；
+  /// - 默认接收人直发 → [AppState.sendPendingShare] 的循环会把它一起发掉；
+  /// - 发送刚结束 → 下一轮轮询再触发一次完整流程。
+  void _pollSpool() {
+    if (!mounted) return;
+    // 先看有没有再取：takeAll 会 rename 文件，没东西时不该产生 IO。
+    if (ShareSpool.pendingCount() == 0) return;
+    final files = ShareSpool.takeAll();
+    if (files.isEmpty) return;
+    // 用户刚取消：这一批直接丢掉，不要重新弹面板。
+    final until = _shareSuppressedUntil;
+    if (until != null && DateTime.now().isBefore(until)) {
+      SingleInstance.log('spool: dropped (user cancelled) files=$files');
+      return;
+    }
+    SingleInstance.log('spool: picked up files=$files');
+    state.injectShared(files);
+  }
+
+  /// 启动清单轮询。
+  ///
+  /// 测试环境不启动：`flutter test` 的宿主进程在 Windows 上同样会走到这里，
+  /// 常驻定时器会让每个 widget 测试都报 pending timer。测试要验证清单行为
+  /// 时直接调 [ShareSpool] 与 `AppState.injectShared`，不需要这层轮询。
+  void _startSpoolPolling() {
+    if (!Platform.isWindows) return;
+    if (Platform.environment.containsKey('FLUTTER_TEST')) return;
+    _spoolTimer?.cancel();
+    _spoolTimer = Timer.periodic(_spoolPollInterval, (_) => _pollSpool());
+  }
+
   /// 取走待处理的分享并弹联系人选择；没有内容时静默返回。
   Future<void> _consumeShare() async {
     // 重入闸：800ms timer / resumed / 单实例交接注入可能并发触发，
     // 选人面板只能弹一个
-    if (_shareFlowBusy) return;
+    // 面板开着 / 正在发送时又来了新文件（多选文件的兄弟进程是陆续到的）：
+    // 不能直接丢弃，记一笔，等这一轮收尾再收一次。
+    if (_shareFlowBusy) {
+      _shareFlushPending = true;
+      return;
+    }
     _shareFlowBusy = true;
     try {
       await _consumeShareInner();
     } finally {
       _shareFlowBusy = false;
+      if (_shareFlushPending) {
+        _shareFlushPending = false;
+        _scheduleShareFlush();
+      }
     }
   }
 
   Future<void> _consumeShareInner() async {
+    // 先把磁盘清单里积压的文件全部收进来（兄弟实例写的）。
+    // 放在最前面：无论这一轮是被哪个时机触发的，清单里的东西都不能漏。
+    _pollSpool();
     // Windows 资源管理器右键传来的文件（启动参数）优先
     var got = state.consumeLaunchArgs();
     if (!got) got = await state.consumeShared();
@@ -528,49 +714,107 @@ class _ShellState extends State<Shell> with WidgetsBindingObserver {
     if (!mounted) return;
     final contacts = state.conversations.map((c) => c.device).toList();
     if (!state.chatReady || contacts.isEmpty) {
-      state.dismissPendingShare();
-      state.setChatError('分享未发送：聊天未就绪或还没有可发送的联系人（先配对一台设备）');
+      // **不要 dismissPendingShare()。**
+      //
+      // 以前这里直接清空待发送清单：冷启动时 Rust 桥接 + enableChat 要好几秒，
+      // 而资源管理器多选文件会同时拉起 N 个进程抢 CPU，10×300ms 的等待窗口
+      // 经常不够 —— 一次清空就是「露文件」：文件明明交接进来了，却被无声丢掉。
+      //
+      // 现在保留清单，只提示一次，并排一次延迟重试；等聊天就绪后由
+      // _scheduleShareFlush 那一路自然接上。
+      state.setChatError('分享暂未发送：聊天未就绪或还没有可发送的联系人（先配对一台设备），稍后自动重试');
+      _shareFlushPending = true;
+      _shareMergeTimer?.cancel();
+      _shareMergeTimer = Timer(const Duration(seconds: 2), () {
+        if (mounted) _consumeShare();
+      });
       return;
     }
-    final id = await showModalBottomSheet<String>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 14, 16, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text('分享到',
-                    style: TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w700)),
-              ),
-            ),
-            for (final d in contacts)
-              ListTile(
-                title: Text(d.displayName),
-                subtitle: Text(d.online ? '在线' : '离线'),
-                onTap: () => Navigator.pop(sheetContext, d.id),
-              ),
-          ],
-        ),
-      ),
-    );
+    // 资源管理器发送：窗口被别的程序压着时用户看不到任何反馈，
+    // 自动切到前台（设置里可关，默认开）。
+    if (state.autoShowOnShare && Platform.isWindows) {
+      unawaited(_bringWindowToFront());
+    }
+    // 设了默认接收人 → 资源管理器这条一次性投递路径直接发出去，不弹面板。
+    // 只有**联系人菜单里显式设过**才会命中；设备被删/未配对时
+    // defaultReceiveDevice 返回 null，自动退回选人面板，不会把文件丢掉。
+    final preset = state.defaultReceiveDevice;
+    if (preset != null) {
+      final count = state.pendingShareFiles.length;
+      // **不管发没发成功都要继续检测清单。**
+      //
+      // 离线时 sendPendingShare 会把文件塞进发件箱并立刻返回（不发），
+      // 那时磁盘清单里可能还压着兄弟进程后写的文件。以前只在「发送成功」
+      // 之后补一次检测，离线场景下这批文件就悬着不动 —— 那也是一处露文件。
+      try {
+        await state.sendPendingShare(preset.id);
+      } finally {
+        if (mounted) {
+          state.openConversationWith(preset.id);
+          OsdToast.success(
+            context,
+            count > 0
+                ? '已发送 $count 个文件给 ${preset.displayName}'
+                : '已发送给 ${preset.displayName}',
+          );
+        }
+        // 无条件补一次：离线/失败也要把清单里的后续文件接上。
+        if (ShareSpool.pendingCount() > 0) _scheduleShareFlush();
+      }
+      return;
+    }
+    // 居中面板（桌面端底部弹层离鼠标太远，也容易被窗口边缘裁掉）。
+    // 面板自己读 AppState 的待发送清单做摘要，取消返回 null。
+    //
+    // 记下面板打开那一刻的序号：面板开着的时候兄弟进程还在交接新文件，
+    // 用户点取消只该取消**他看到的那一批**，不能把后来到的也一起清掉
+    //（那是「露文件」的另一个来源）。
+    final id = await showShareTargetDialog(context);
     if (id == null) {
+      // 用户取消 = 这一批不发了。
+      //
+      // 必须把内存清单和磁盘清单**一起**清掉，并开一个抑制窗口：
+      // 兄弟进程还在陆续写，不压住就会立刻又弹一个面板（用户按几次取消
+      // 就弹几次，面板根本关不掉）。
+      _shareSuppressedUntil = DateTime.now().add(_shareSuppressWindow);
       state.dismissPendingShare();
+      ShareSpool.clear();
+      _shareFlushPending = false;
       return;
     }
-    await state.sendPendingShare(id);
-    state.openConversationWith(id);
+    try {
+      await state.sendPendingShare(id);
+      state.openConversationWith(id);
+    } finally {
+      // 无条件补一次（离线/异常也一样）：发送期间兄弟实例可能又写了新文件。
+      if (ShareSpool.pendingCount() > 0) _scheduleShareFlush();
+    }
+  }
+
+  /// 把窗口提到前台（最小化则先还原）。
+  ///
+  /// 只在「资源管理器发送」这条路径上调用：用户此刻的意图就是「用雨传发出去」，
+  /// 抢焦点是他要的，不算打扰。
+  Future<void> _bringWindowToFront() async {
+    try {
+      if (await windowManager.isMinimized()) {
+        await windowManager.restore();
+      }
+      await windowManager.show();
+      await windowManager.focus();
+    } catch (_) {
+      // 窗口管理器不可用（测试/无桌面）：忽略，不影响发送
+    }
   }
 
   void _onState() {
     if (mounted) setState(() {});
-    // 单实例交接：别的进程把分享递进来了 → 走与系统分享相同的选人流程
+    // 单实例交接：别的进程把分享递进来了 → 走与系统分享相同的选人流程。
+    // 多选文件时兄弟进程会连续注入，所以延后到静默 600ms 再处理，
+    // 让 pendingShareFiles 收全（见 _shareMergeTimer 的说明）。
     if (state.shareSeq != _seenShareSeq) {
       _seenShareSeq = state.shareSeq;
-      _consumeShare();
+      _scheduleShareFlush();
     }
     // 通知桥接放最后：setState 之后再读 state，context 也已可用
     _bridgeNotificationsToOsd();

@@ -175,54 +175,205 @@ String fileExt(String name) {
   return i < 0 ? '' : name.substring(i + 1).toLowerCase();
 }
 
+/// 文件大类。
+///
+/// 气泡卡片按**大类**决定图标与配色（用户要求：音频 / 文档 / 程序要有
+/// 自己的卡片图标，不能统统落到「通用文件」那一张）。扩展名 → 大类的映射
+/// 集中在 [_extKind]，新增一种后缀只改表，不改两处 switch。
+enum FileKind {
+  image,
+  video,
+  audio,
+  document,
+  sheet,
+  slide,
+  archive,
+  program,
+  other,
+}
+
+/// 扩展名（小写，不含点）→ 大类。
+///
+/// 只收录「认得出就必须给专属图标」的后缀；认不出的一律 [FileKind.other]，
+/// 走通用文件图标 —— 宁可保守，也不要给 .dat 编一个语义。
+const Map<String, FileKind> _extKind = <String, FileKind>{
+  // ---- 图片 ----
+  'png': FileKind.image,
+  'jpg': FileKind.image,
+  'jpeg': FileKind.image,
+  'gif': FileKind.image,
+  'webp': FileKind.image,
+  'bmp': FileKind.image,
+  'heic': FileKind.image,
+  'svg': FileKind.image,
+  // ---- 视频 ----
+  'mp4': FileKind.video,
+  'mkv': FileKind.video,
+  'mov': FileKind.video,
+  'avi': FileKind.video,
+  'webm': FileKind.video,
+  'flv': FileKind.video,
+  'wmv': FileKind.video,
+  'm4v': FileKind.video,
+  'mpeg': FileKind.video,
+  'mpg': FileKind.video,
+  // ---- 音频（本轮新增专属图标）----
+  'mp3': FileKind.audio,
+  'wav': FileKind.audio,
+  'flac': FileKind.audio,
+  'aac': FileKind.audio,
+  'm4a': FileKind.audio,
+  'ogg': FileKind.audio,
+  'oga': FileKind.audio,
+  'opus': FileKind.audio,
+  'wma': FileKind.audio,
+  'ape': FileKind.audio,
+  'amr': FileKind.audio,
+  'aiff': FileKind.audio,
+  'mid': FileKind.audio,
+  'midi': FileKind.audio,
+  // ---- 文档（本轮新增专属图标）----
+  'pdf': FileKind.document,
+  'doc': FileKind.document,
+  'docx': FileKind.document,
+  'txt': FileKind.document,
+  'md': FileKind.document,
+  'markdown': FileKind.document,
+  'rtf': FileKind.document,
+  'odt': FileKind.document,
+  'pages': FileKind.document,
+  'tex': FileKind.document,
+  'epub': FileKind.document,
+  'mobi': FileKind.document,
+  'log': FileKind.document,
+  // ---- 表格 / 幻灯片 ----
+  'xls': FileKind.sheet,
+  'xlsx': FileKind.sheet,
+  'csv': FileKind.sheet,
+  'ods': FileKind.sheet,
+  'numbers': FileKind.sheet,
+  'ppt': FileKind.slide,
+  'pptx': FileKind.slide,
+  'key': FileKind.slide,
+  'odp': FileKind.slide,
+  // ---- 压缩包 / 镜像 ----
+  'zip': FileKind.archive,
+  'rar': FileKind.archive,
+  '7z': FileKind.archive,
+  'tar': FileKind.archive,
+  'gz': FileKind.archive,
+  'tgz': FileKind.archive,
+  'bz2': FileKind.archive,
+  'xz': FileKind.archive,
+  'iso': FileKind.archive,
+  // ---- 程序（本轮新增专属图标：可执行文件 / 安装包 / 脚本 / 源码）----
+  'apk': FileKind.program,
+  'ipa': FileKind.program,
+  'exe': FileKind.program,
+  'msi': FileKind.program,
+  'msix': FileKind.program,
+  'bat': FileKind.program,
+  'cmd': FileKind.program,
+  'com': FileKind.program,
+  'scr': FileKind.program,
+  'ps1': FileKind.program,
+  'sh': FileKind.program,
+  'zsh': FileKind.program,
+  'vbs': FileKind.program,
+  'dll': FileKind.program,
+  'so': FileKind.program,
+  'dylib': FileKind.program,
+  'jar': FileKind.program,
+  'war': FileKind.program,
+  'deb': FileKind.program,
+  'rpm': FileKind.program,
+  'pkg': FileKind.program,
+  'dmg': FileKind.program,
+  'app': FileKind.program,
+  'bin': FileKind.program,
+  'py': FileKind.program,
+  'rb': FileKind.program,
+  'pl': FileKind.program,
+  'js': FileKind.program,
+  'ts': FileKind.program,
+  'go': FileKind.program,
+  'rs': FileKind.program,
+  'c': FileKind.program,
+  'h': FileKind.program,
+  'cpp': FileKind.program,
+  'hpp': FileKind.program,
+  'cs': FileKind.program,
+  'java': FileKind.program,
+  'kt': FileKind.program,
+  'swift': FileKind.program,
+  'dart': FileKind.program,
+};
+
+/// 扩展名 → 大类（大小写不敏感；无后缀 / 认不出 = [FileKind.other]）。
+FileKind fileKindOf(String ext) =>
+    _extKind[ext.trim().toLowerCase()] ?? FileKind.other;
+
+/// 类型色。
+///
+/// 同一大类共用一种色：卡片上「图标 + 图标底片 + 边框」三处都取它，
+/// 色一散整张卡片就花了。少数后缀有自己的品牌色（pdf 红、apk 安卓青）。
 Color extColor(String ext) {
-  switch (ext) {
+  final e = ext.trim().toLowerCase();
+  switch (e) {
     case 'pdf':
       return const Color(0xFFEF4444);
-    case 'doc':
-    case 'docx':
-      return const Color(0xFF3B82F6);
-    case 'zip':
-    case 'rar':
-    case '7z':
-      return const Color(0xFFF59E0B);
-    case 'mp4':
-    case 'mkv':
-    case 'mov':
-      return const Color(0xFF8B5CF6);
-    case 'png':
-    case 'jpg':
-    case 'jpeg':
-    case 'gif':
-      return const Color(0xFF10B981);
     case 'apk':
       return const Color(0xFF14B8A6);
-    default:
+  }
+  switch (fileKindOf(e)) {
+    case FileKind.image:
+      return const Color(0xFF10B981);
+    case FileKind.video:
+      return const Color(0xFF8B5CF6);
+    case FileKind.audio:
+      return const Color(0xFFF97316);
+    case FileKind.document:
+      return const Color(0xFF3B82F6);
+    case FileKind.sheet:
+      return const Color(0xFF16A34A);
+    case FileKind.slide:
+      return const Color(0xFFEA580C);
+    case FileKind.archive:
+      return const Color(0xFFF59E0B);
+    case FileKind.program:
+      return const Color(0xFF0EA5E9);
+    case FileKind.other:
       return const Color(0xFF64748B);
   }
 }
 
+/// 类型图标：一张卡片最先被眼睛读到的东西。
 IconData extIcon(String ext) {
-  switch (ext) {
+  final e = ext.trim().toLowerCase();
+  switch (e) {
     case 'pdf':
       return Icons.picture_as_pdf;
-    case 'doc':
-    case 'docx':
-      return Icons.article;
-    case 'zip':
-    case 'rar':
-    case '7z':
-      return Icons.folder_zip;
-    case 'mp4':
-    case 'mkv':
-    case 'mov':
-      return Icons.movie;
-    case 'png':
-    case 'jpg':
-    case 'jpeg':
-    case 'gif':
+    case 'apk':
+      return Icons.android;
+  }
+  switch (fileKindOf(e)) {
+    case FileKind.image:
       return Icons.image;
-    default:
+    case FileKind.video:
+      return Icons.movie;
+    case FileKind.audio:
+      return Icons.audiotrack;
+    case FileKind.document:
+      return Icons.description;
+    case FileKind.sheet:
+      return Icons.table_chart;
+    case FileKind.slide:
+      return Icons.slideshow;
+    case FileKind.archive:
+      return Icons.folder_zip;
+    case FileKind.program:
+      return Icons.terminal;
+    case FileKind.other:
       return Icons.insert_drive_file;
   }
 }

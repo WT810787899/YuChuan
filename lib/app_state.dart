@@ -14,6 +14,7 @@ import 'services/transfer_service.dart';
 import 'src/rust/api/transfer.dart' as rust_transfer;
 import 'services/discovery_service.dart';
 import 'services/pairing_service.dart';
+import 'services/launch_paths.dart';
 import 'services/platform_channel.dart';
 
 /// Which surface the right-hand content area is showing.
@@ -145,6 +146,46 @@ class AppState extends ChangeNotifier {
   /// ponytail: 同上 —— 只落盘，暂未接入 Rust 传输层。
   double speedLimitMb = 0;
 
+  /// 设置项：资源管理器「通过雨传发送」时把窗口自动切到前台（**默认开启**）。
+  ///
+  /// 为什么要有开关：右键发送时雨传通常被别的窗口压在后面，用户得自己去
+  /// 任务栏点一下才知道「发出去了没有」。自动切前台省掉这一步；但有人
+  /// 习惯「发完继续在资源管理器里干活」，所以允许关掉。
+  bool autoShowOnShare = true;
+
+  /// 设置项：启动时检查更新（**默认关闭**）。
+  ///
+  /// 这是唯一会主动访问公网的开关，默认必须关：雨传的卖点是「不联网、
+  /// 不经第三方」，偷偷外连会直接违背这一点。用户显式开启后，启动时
+  /// 才查一次 GitHub Release；关闭时连「手动检查」按钮也不显示。
+  bool checkUpdatesEnabled = false;
+
+  /// 默认接收联系人（peerId；空串 = 未设置）。
+  ///
+  /// 资源管理器右键「通过雨传发送」是**一次性投递**：每次都要选一遍人，
+  /// 频繁传文件的用户会觉得啰嗦。设了默认接收人之后，这条路径直接发出去，
+  /// 不再弹选人面板；文件 TAB 里的「转发」仍然走全局选人（那是用户显式
+  /// 指定目标的操作，不该被一个隐式偏好改写）。
+  String defaultReceivePeerId = '';
+
+  /// 默认接收人的设备（未设置或已被删除时返回 null）。
+  LanDevice? get defaultReceiveDevice {
+    final id = defaultReceivePeerId;
+    if (id.isEmpty) return null;
+    for (final c in conversations) {
+      if (c.device.id == id) return c.device;
+    }
+    return null;
+  }
+
+  /// 设置/清除默认接收人；传空串 = 取消默认接收。
+  void setDefaultReceivePeer(String peerId) {
+    if (defaultReceivePeerId == peerId) return;
+    defaultReceivePeerId = peerId;
+    notifyListeners();
+    _savePrefs();
+  }
+
   /// 设置项目录（数据目录解析后由 [loadPairingStore] 注入；
   /// null = 还没解析到，不落盘 —— 与 `AppearanceState._dataDir` 同一套语义）。
   String? _prefsDir;
@@ -214,6 +255,9 @@ class AppState extends ChangeNotifier {
       autoAcceptFiles = m['autoAccept'] as bool? ?? true;
       speedLimitMb = (m['speedLimitMb'] as num? ?? 0).toDouble().clamp(0, 50);
       filterVirtualNic = m['filterVirtualNic'] as bool? ?? true;
+      defaultReceivePeerId = (m['defaultReceivePeer'] as String? ?? '').trim();
+      checkUpdatesEnabled = m['checkUpdates'] as bool? ?? false;
+      autoShowOnShare = m['autoShowOnShare'] as bool? ?? true;
     } catch (_) {
       // 配置损坏不影响启动
     }
@@ -228,6 +272,9 @@ class AppState extends ChangeNotifier {
         'autoAccept': autoAcceptFiles,
         'speedLimitMb': speedLimitMb,
         'filterVirtualNic': filterVirtualNic,
+        'defaultReceivePeer': defaultReceivePeerId,
+        'checkUpdates': checkUpdatesEnabled,
+        'autoShowOnShare': autoShowOnShare,
       }));
     } catch (_) {
       // 保存失败静默（只影响下次启动记忆）
@@ -236,6 +283,20 @@ class AppState extends ChangeNotifier {
 
   void setAutoAcceptFiles(bool v) {
     autoAcceptFiles = v;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  /// 开关「资源管理器发送时自动切到前台」并落盘（默认开启）。
+  void setAutoShowOnShare(bool v) {
+    autoShowOnShare = v;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  /// 开关「启动时检查更新」并落盘（默认关闭）。
+  void setCheckUpdatesEnabled(bool v) {
+    checkUpdatesEnabled = v;
     notifyListeners();
     _savePrefs();
   }
@@ -1106,6 +1167,12 @@ class AppState extends ChangeNotifier {
     if (selectedDevice != null && selectedDevice! >= devices.length) {
       selectedDevice = null;
     }
+    // 4) 默认接收人指向被删掉的设备时一并清掉：留着只会让资源管理器菜单
+    //    每次都「发送失败：文件不存在/未连接」，而用户根本不知道指向了谁。
+    if (defaultReceivePeerId == deviceId) {
+      defaultReceivePeerId = '';
+      _savePrefs();
+    }
     await rebuildConversations();
     notifyListeners();
     return ok;
@@ -1832,7 +1899,11 @@ class AppState extends ChangeNotifier {
         // 控制消息（删除通知等）与本机已删/已取消的消息不参与显示
         final loaded = page
             .where((m) =>
-                !isControlText(m.text) && !_removedMsgIds.contains(m.id))
+                !isControlText(m.text) &&
+                !_removedMsgIds.contains(m.id) &&
+                // 台账里记过「已取消」的文件消息永不复活（撤销残存）。
+                // 光靠 _removedMsgIds 不够：那是进程内 Set，重启即空。
+                !_cancelledFileMsgIds.contains(m.id))
             .map(_toChatMessage)
             .toList();
         final existing = {for (final m in list) m.id};
@@ -2014,7 +2085,9 @@ class AppState extends ChangeNotifier {
     // 而未知设备在界面上的名字就是原始 id（看起来像乱码）
     if (!isPaired(peerId)) return;
     // 本机已删/已取消的消息不再回流
+    // _cancelledFileMsgIds 覆盖跨重启的「已取消」（_removedMsgIds 只在进程内）。
     if (_removedMsgIds.contains(dto.id)) return;
+    if (_cancelledFileMsgIds.contains(dto.id)) return;
 
     final list = _historyFor(peerId);
     if (list.any((m) => m.id == dto.id)) return; // 幂等（重连重放）
@@ -2134,10 +2207,19 @@ class AppState extends ChangeNotifier {
   static const int _maxTransferOutcomes = 400;
 
   void _recordTransferOutcome(String fileId,
-      {required bool failed, String path = ''}) {
+      {required bool failed, String path = '', bool cancelled = false}) {
     if (fileId.isEmpty) return;
     _transferOutcomes[fileId] = {
       'failed': failed,
+      // 「取消」必须单独记，不能并进 failed：
+      //
+      // 取消后气泡被摘掉、存储里那条也删了，看起来已经干净 —— 但只要
+      // 删除慢了一步（Rust 侧 append 与 remove 竞态、进程在两者之间被杀），
+      // 重启读历史时 _toChatMessage 又会把它建回来。台账里没有它的记录时
+      // 一律按「已完成 100%」还原，于是用户看到的就是「我明明取消了，
+      // 它却变成一条发送成功的文件」（用户反馈的「撤销残存」）。
+      // 记下 cancelled 之后，读历史时就能把这类气泡直接滤掉。
+      'cancelled': cancelled,
       'path': path,
       'ts': DateTime.now().millisecondsSinceEpoch,
     };
@@ -2154,7 +2236,9 @@ class AppState extends ChangeNotifier {
       }
     }
     _saveTransferOutcomes();
+    _rebuildCancelledMsgIds();
   }
+
 
   File? get _transferOutcomesFile {
     final dir = DiscoveryService.instance.dataDir;
@@ -2182,9 +2266,11 @@ class AppState extends ChangeNotifier {
         ..clear()
         ..addAll(map.map(
             (k, v) => MapEntry(k, Map<String, dynamic>.from(v as Map))));
+      _rebuildCancelledMsgIds();
     } catch (_) {
       // 台账损坏：清空重来，不影响收发
       _transferOutcomes.clear();
+      _cancelledFileMsgIds.clear();
     }
   }
 
@@ -2318,22 +2404,49 @@ class AppState extends ChangeNotifier {
     return true;
   }
 
-  /// 把待处理的分享发给指定联系人，并清空待处理状态。
+  /// 把待处理的分享发给指定联系人。
+  ///
+  /// **逐个取走，不整批快照。**
+  ///
+  /// 以前是 `files = [...pendingShareFiles]` 然后立刻 `clear()`，再逐个
+  /// `await sendFilePath`。每个文件的发送要走算哈希、拨号、等传输确认，
+  /// 慢的能拖好几秒；这期间多选文件的兄弟进程还在往 pendingShareFiles 里
+  /// 注入 —— 那一轮已经不会再看了，只能等下一轮弹第二个面板，用户看到的
+  /// 就是「部分文件没被追加进去」。
+  ///
+  /// 现在改成每次从清单头部取一个就发一个，直到清单被取空：新注入的文件
+  /// 会自然落进同一个循环里一起发完，不会再被晾在一边。
   Future<void> sendPendingShare(String peerId) async {
     final text = pendingShareText;
-    final files = List<String>.from(pendingShareFiles);
     pendingShareText = '';
-    pendingShareFiles.clear();
     if (text.isNotEmpty) {
       await sendTextTo(peerId, text);
     }
-    for (final f in files) {
-      final lower = f.toLowerCase();
-      final kind = const ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']
-              .any(lower.endsWith)
-          ? MessageKind.image
-          : MessageKind.file;
-      await sendFilePath(f, kind: kind, peerId: peerId);
+    while (pendingShareFiles.isNotEmpty) {
+      // 取出一个待发送项。**可能是文件夹**：资源管理器可以把整个文件夹
+      // 右键发过来，这里要当场展开成文件清单，保留目录结构。
+      final item = pendingShareFiles.removeAt(0);
+      final expanded = LaunchPaths.expand([item], folderSep: kFolderSep);
+      for (final e in expanded) {
+        final lower = e.path.toLowerCase();
+        final kind = const ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']
+                .any(lower.endsWith)
+            ? MessageKind.image
+            : MessageKind.file;
+        try {
+          await sendFilePath(
+            e.path,
+            kind: kind,
+            peerId: peerId,
+            fileNameOverride: e.nameOverride,
+          );
+        } catch (_) {
+          // 单个文件出错（文件被删、桥接异常）**不能让整批停下**：
+          // 以前没有这层保护，一个异常就把后面的文件全留在清单里，
+          // 用户看到的就是「露文件」。
+        }
+        notifyListeners();
+      }
     }
     notifyListeners();
   }
@@ -2350,10 +2463,19 @@ class AppState extends ChangeNotifier {
   /// 分享完全相同的「选联系人」流程。
   void injectShared(List<String> files) {
     if (files.isEmpty) return;
-    pendingShareText = '';
-    pendingShareFiles
-      ..clear()
-      ..addAll(files);
+    // **追加，不覆盖。**
+    //
+    // 资源管理器多选文件右键发送时，Shell 是「每个文件各拉一个进程」
+    //（MultiSelectModel=Player 的语义）。这些进程都会把各自的文件交接给
+    // 主实例，于是这个方法会被连续调用 N 次。以前这里是 clear() + addAll()：
+    // 每来一次就把上一批整个冲掉，最终只剩最后一个文件 —— 用户看到的就是
+    // 「怎么发送都只有一个文件」。
+    //
+    // 去重是必要的：同一个进程重试交接（waitForPrimary 的轮询）会把同一批
+    // 文件重复递进来，不去重就会把同一个文件发两遍。
+    for (final f in files) {
+      if (!pendingShareFiles.contains(f)) pendingShareFiles.add(f);
+    }
     _shareSeq++;
     notifyListeners();
   }
@@ -2379,15 +2501,18 @@ class AppState extends ChangeNotifier {
     } catch (_) {
       return false;
     }
-    final files = args
-        .where((a) => !a.startsWith('-') && File(a).existsSync())
-        .toList();
+    // 文件夹也要认（`File(dir).existsSync()` 对文件夹是 false）。
+    final files = LaunchPaths.existingItems(args);
     if (files.isEmpty) return false;
     _launchArgsConsumed = true;
-    pendingShareText = '';
-    pendingShareFiles
-      ..clear()
-      ..addAll(files);
+    // **同样只追加不覆盖。**
+    //
+    // 主实例自己也可能带文件参数（右键第一个文件把它拉起来），而兄弟进程
+    // 交接来的文件可能已经先一步写进 pendingShareFiles。这里再 clear() 一次
+    // 会把它们全部冲掉，同样表现为「只发出去一个文件」。
+    for (final f in files) {
+      if (!pendingShareFiles.contains(f)) pendingShareFiles.add(f);
+    }
     _shareSeq++;
     notifyListeners();
     return true;
@@ -2410,13 +2535,19 @@ class AppState extends ChangeNotifier {
     String fileId = '';
     var progress = 0.0;
     var failed = false;
+    var cancelled = false;
     String filePath = '';
     var state = dto.fromMe ? SendState.sent : SendState.delivered;
 
     if (isFile && dto.id.startsWith('file-')) {
       fileId = dto.id.substring(5);
       final rec = _transferOutcomes[fileId];
-      if (rec != null) {
+      // 台账里明确记过「已取消」：这条消息本就不该存在（取消时气泡被摘、
+      // 存储那条也删了，但删除与落库可能竞态、或进程正好被杀）。
+      // 直接按取消态还原，调用方据此过滤（见 [_removedMsgIds] 的同源处理）。
+      if (rec != null && rec['cancelled'] == true) {
+        cancelled = true;
+      } else if (rec != null) {
         failed = rec['failed'] == true;
         progress = failed ? 0 : 1;
         state = failed ? SendState.failed : SendState.delivered;
@@ -2443,6 +2574,7 @@ class AppState extends ChangeNotifier {
       fileId: fileId,
       progress: progress,
       failed: failed,
+      cancelled: cancelled,
       filePath: filePath,
     );
   }
@@ -2458,6 +2590,7 @@ class AppState extends ChangeNotifier {
   Timer? _transferTimer;
 
   /// 发起真实文件传输：选中的文件 → 计算哈希 → 分块发出 → 消息上屏（T4.5）。
+  /// 发起真实文件传输：选中的文件 → 内容 id → 分块发出 → 消息上屏（T4.5）。
   ///
   /// [kind]：MessageKind.file / image。失败时消息直接标红可重试入口在 UI。
   /// 返回**是否真的把文件交给了 Rust 传输引擎**（发起了一次传输）。
@@ -2528,6 +2661,7 @@ class AppState extends ChangeNotifier {
       msg = reuse;
     } else {
       // 先上屏（sending，0%），Rust 侧算哈希可能要一两秒
+      // 先上屏（sending，0%）：Rust 侧还要开文件、算内容 id（采样，恒定 1MB）
       msg = ChatMessage(
         id: 'pending-file-${DateTime.now().microsecondsSinceEpoch}',
         fromMe: true,
@@ -2596,6 +2730,13 @@ class AppState extends ChangeNotifier {
       // 用户在算哈希期间点了「取消」：这里拿到 fileId 后立刻撤掉，不再上屏
       if (_cancelledPending.remove(msg.id)) {
         await TransferService.instance.cancel(status.fileId);
+        // 取消意图必须落台账 + 撤发件箱，否则这条「算哈希期间被取消」的
+        // 记录会：① 重启后按已完成复活；② 被 flushOutbox 重新补发。
+        _transferCancelled.add(status.fileId);
+        _recordTransferOutcome(status.fileId, failed: false, cancelled: true);
+        unawaited(ChatService.instance
+            .outboxCancel('file-${status.fileId}')
+            .catchError((_) => false));
         return false; // 用户主动取消：没发出去，但条目由取消路径处理
       }
       final real = ChatMessage(
@@ -2670,6 +2811,11 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _pollTransfers() async {
+    // hub 线程守卫：Rust 的传输中枢是一个普通线程，panic 或被系统回收后
+    // `HUB_STATE` 里那些 sends/recvs 仍然在，`transfer_status()` 也照样返回
+    // 「未完成」——于是 UI 的进度条永远停在那儿，谁也不报错。
+    // 每轮问一句「hub 还活着吗」，不活就重新拉起（幂等）。
+    await _ensureHubAlive();
     // 这里**不能**拿 `chat_sessions()` 的 connected 去把对端标成在线。
     //
     // 试过并回退了：`is_connected()` 只表示「连接对象还活着」，对端进程被冻结、
@@ -2698,7 +2844,10 @@ class AppState extends ChangeNotifier {
       if (s.dir == rust_transfer.TransferDir.receive &&
           !_transferMsgs.containsKey(s.fileId) &&
           !_transferPersisted.contains(s.fileId) &&
-          !_transferCancelled.contains(s.fileId)) {
+          !_transferCancelled.contains(s.fileId) &&
+          // 台账里的取消标记跨重启存活：重启后 _transferCancelled 是空的，
+          // 只有它能拦住「被取消过的文件又被补发/重传」时重新长出气泡。
+          _transferOutcomes[s.fileId]?['cancelled'] != true) {
         // 新的入站传输：给对应会话插一条文件消息。
         // 注意：**已完成的也要建** —— 小文件常常在两次轮询之间就传完了，
         // 之前被 !s.finished 挡掉，对端就完全看不到这条消息（用户反馈的
@@ -2718,7 +2867,9 @@ class AppState extends ChangeNotifier {
           msg.cancelled = true;
           msg.failed = false;
           _transferCancelled.add(s.fileId);
-          _recordTransferOutcome(s.fileId, failed: true);
+          // 记成 cancelled 而不是 failed：failed 会被 _toChatMessage 还原成
+          // 「失败 0%」的红条，而取消的消息本来就不该再出现在聊天里。
+          _recordTransferOutcome(s.fileId, failed: false, cancelled: true);
           _removeMessageEverywhere(msg);
         } else if (s.failed) {
           msg.state = SendState.failed;
@@ -2783,6 +2934,22 @@ class AppState extends ChangeNotifier {
     unawaited(_updateKeepAlive());
   }
 
+  /// 上次确认 hub 存活的时间（避免每 400ms 都跨桥问一次）。
+  int _lastHubProbeMs = 0;
+
+  /// hub 不在了就重新拉起。节流 3s。
+  Future<void> _ensureHubAlive() async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastHubProbeMs < 3000) return;
+    _lastHubProbeMs = now;
+    try {
+      if (await TransferService.instance.hubRunning()) return;
+      // 中枢没了：重新 ensureHub（内部幂等，会把事件通道重建）
+      await TransferService.instance.init();
+    } catch (_) {
+      // 桥未就绪（测试/演示模式）：静默跳过
+    }
+  }
   /// 前台服务是否已开（Task 10：仅在真有活干时才开，避免白挂常驻通知）。
   bool _keepAliveOn = false;
 
@@ -3377,6 +3544,42 @@ class AppState extends ChangeNotifier {
   /// 已取消的传输 id：既不重建入站气泡，也不参与自动补发。
   final Set<String> _transferCancelled = {};
 
+  /// 台账里标记为「已取消」的文件消息 id（`file-<fileId>`）。
+  ///
+  /// 为什么需要独立一份：[_removedMsgIds] 是进程内 Set，重启即空；而
+  /// 「取消」这个用户意图必须跨重启存活，否则被删掉的那条文件消息会在
+  /// 下次读历史时按「已完成」复活（用户反馈的「撤销残存」）。
+  /// 真相源是持久化的 [_transferOutcomes] 里的 `cancelled` 标记。
+  /// 真相源是持久化的 [_transferOutcomes] 里的 `cancelled` 标记，这里缓存
+  /// 成 Set 供逐条消息判定（读历史/收消息都在热路径上，不能每次重建）。
+  final Set<String> _cancelledFileMsgIds = {};
+
+  /// 按台账重建 [_cancelledFileMsgIds]（载入台账与每次落台账后调用）。
+  void _rebuildCancelledMsgIds() {
+    _cancelledFileMsgIds.clear();
+    for (final e in _transferOutcomes.entries) {
+      if (e.value['cancelled'] == true) {
+        _cancelledFileMsgIds.add('file-${e.key}');
+      }
+    }
+  }
+
+  /// 供测试直接落一条台账（验证「取消跨重启存活」）。
+  @visibleForTesting
+  void debugRecordTransferOutcome(String fileId,
+          {bool failed = false, bool cancelled = false, String path = ''}) =>
+      _recordTransferOutcome(fileId,
+          failed: failed, cancelled: cancelled, path: path);
+
+  /// 供测试把一条存储 DTO 走真实的 [_toChatMessage] 还原逻辑。
+  @visibleForTesting
+  ChatMessage debugToChatMessage(rust_chat.MessageDto dto) => _toChatMessage(dto);
+
+  /// 该消息 id 是否被台账标记为「已取消」（读历史时的过滤依据）。
+  @visibleForTesting
+  bool debugIsCancelledFileMsg(String msgId) =>
+      _cancelledFileMsgIds.contains(msgId);
+
   /// 已删除/已取消的消息 id：从存储重载历史时也要滤掉，
   /// 否则连上对端触发强制刷新时，删掉的气泡会被又拉回来。
   final Set<String> _removedMsgIds = {};
@@ -3412,14 +3615,40 @@ class AppState extends ChangeNotifier {
   Future<void> cancelTransfer(ChatMessage msg) async {
     if (msg.fileId.isEmpty) {
       _cancelledPending.add(msg.id);
+      // 还没拿到 fileId（Rust 正在算哈希）：发件箱里可能已经排好了这条
+      // `file-<内容哈希>` 条目。不撤掉的话，400ms 后的 flushOutbox 会把
+      // 它重新发出去 —— 用户看到的就是「取消了，过一会儿又自己发起来」。
+      // 内容哈希必须异步算，所以这里 fire-and-forget，失败也不影响取消本身。
+      final path = msg.filePath;
+      if (path.isNotEmpty) {
+        unawaited(() async {
+          try {
+            final contentId = await ChatService.instance.fileContentId(path);
+            await ChatService.instance.outboxCancel('file-$contentId');
+            _recordTransferOutcome(contentId, failed: false, cancelled: true);
+          } catch (_) {
+            // 桥未就绪 / 文件已不在：没有条目可撤，取消照常生效
+          }
+        }());
+      }
     } else {
       _transferCancelled.add(msg.fileId);
+      // 台账落「已取消」：这是跨重启的意图记录，读历史时据此把这条
+      // 文件消息滤掉（见 _cancelledFileMsgIds）。不记的话，只要删除存储
+      // 那一步没走到（竞态 / 进程被杀），重启后它就按「已完成 100%」复活。
+      _recordTransferOutcome(msg.fileId, failed: false, cancelled: true);
       try {
         await TransferService.instance.cancel(msg.fileId);
       } catch (_) {
         // 传输可能刚好结束：忽略，下面照样把消息收掉
       }
       _transferMsgs.remove(msg.fileId);
+      // 发件箱里同一条也要撤：id 规则是 `file-<fileId>`（内容哈希）。
+      // 留着的话 flushOutbox 每 400ms 都会重新把它补发出去 ——
+      // 用户看到的正是「取消了，过一会儿又自己发起来了」。
+      unawaited(ChatService.instance
+          .outboxCancel('file-${msg.fileId}')
+          .catchError((_) => false));
     }
     msg.cancelled = true;
     msg.failed = false;

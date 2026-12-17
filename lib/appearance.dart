@@ -64,6 +64,15 @@ class AppearanceState extends ChangeNotifier {
   /// 默认就地弹出（用户指定）；设置里可切回底部卡片。
   bool useBottomSheetMenus = false;
 
+  /// 菜单半透明模糊：背景模糊半径（0 = 不模糊，0~40）。
+  ///
+  /// 菜单浮在壁纸/聊天内容之上，纯色底会显得「贴了一块板子」；
+  /// 磨砂玻璃把底下的内容虚化后透出来，视觉上才是浮层。
+  double menuBlur = 18;
+
+  /// 菜单背景不透明度（0.3 ~ 1）。越低越透，但文字对比度也会下降。
+  double menuOpacity = 0.82;
+
   // ----------------------------------------------------------
   // 通知
   // ----------------------------------------------------------
@@ -157,6 +166,9 @@ class AppearanceState extends ChangeNotifier {
       wallpaperOpacity =
           (map['wallpaperOpacity'] as num? ?? 1).toDouble().clamp(0.2, 1);
       useBottomSheetMenus = map['bottomSheetMenus'] as bool? ?? false;
+      menuBlur = (map['menuBlur'] as num? ?? 18).toDouble().clamp(0, 40);
+      menuOpacity =
+          (map['menuOpacity'] as num? ?? 0.82).toDouble().clamp(0.3, 1);
       noticeBannerEnabled = map['noticeBanner'] as bool? ?? true;
       receiveDir = map['receiveDir'] as String?;
       fileGridView = map['fileGridView'] as bool? ?? true;
@@ -281,6 +293,20 @@ class AppearanceState extends ChangeNotifier {
 
   void setBubbleOpacity(double v) {
     bubbleOpacity = v.clamp(0.1, 0.7);
+    notifyListeners();
+    _save();
+  }
+
+  /// 菜单背景模糊半径（0 = 关掉磨砂）。
+  void setMenuBlur(double v) {
+    menuBlur = v.clamp(0, 40);
+    notifyListeners();
+    _save();
+  }
+
+  /// 菜单背景不透明度。
+  void setMenuOpacity(double v) {
+    menuOpacity = v.clamp(0.3, 1);
     notifyListeners();
     _save();
   }
@@ -431,6 +457,8 @@ class AppearanceState extends ChangeNotifier {
         'fileGridView': fileGridView,
         'fileSort': fileSort,
         'inputOpacity': inputOpacity,
+        'menuBlur': menuBlur,
+        'menuOpacity': menuOpacity,
       }));
     } catch (_) {
       // 保存失败静默（只影响下次启动记忆）
