@@ -57,8 +57,15 @@ $headers = @{
 # 不吞掉 stderr 的话 PowerShell 会把「正常进度」当错误直接中断脚本。
 $localTag = git tag -l $tag 2>&1
 if (-not $localTag) {
+    # 只把 ErrorActionPreference 临时降到 Continue：`2>&1 | Out-Null` 不足以挡住
+    # NativeCommandError —— git 写 stderr 的进度行在 Stop 模式下会直接终止脚本。
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     git tag -a $tag -m "雨传 YuChuan $tag" 2>&1 | Out-Null
     git push origin $tag 2>&1 | Out-Null
+    $pushExit = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($pushExit -ne 0) { throw "推送标签 $tag 失败（exit $pushExit）" }
     Write-Host "已创建并推送标签 $tag"
 } else {
     Write-Host "标签 $tag 已存在"
