@@ -52,6 +52,12 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item -Recurse -Force "$winRel\*" $stage
 
+# 本地跑过这个 Release 构建时，程序会在 exe 旁生成 cache/（聊天记录、设备 id、
+# 收到的文件）。那是开发机的运行数据，绝不能打进发布包 —— 用户第一次打开就会
+# 看到别人的会话。这里整目录剔除。
+$staleCache = Join-Path $stage "cache"
+if (Test-Path $staleCache) { Remove-Item -Recurse -Force $staleCache }
+
 # exe 改中文名
 Move-Item -Force (Join-Path $stage $exeAscii) (Join-Path $stage $exeCjk)
 
