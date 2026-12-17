@@ -28,7 +28,6 @@ void main() {
               onPressed: () => showIconMenu(
                 context,
                 anchor: anchor,
-                header: 'a.txt',
                 actions: <IconMenuAction>[
                   for (var i = 0; i < 6; i++)
                     IconMenuAction(

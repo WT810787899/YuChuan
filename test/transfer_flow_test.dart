@@ -148,8 +148,8 @@ void main() {
     }
 
     expect(final_, isNotNull);
-    expect(final_!.failed, isFalse, reason: final_!.error);
-    expect(final_!.transferred.toInt(), bytes.length);
+    expect(final_.failed, isFalse, reason: final_.error);
+    expect(final_.transferred.toInt(), bytes.length);
     expect(doneSeen, isTrue, reason: 'raw 端应收到 FILE_DONE');
     expect(donePayload.contains('ok'), isTrue);
 
