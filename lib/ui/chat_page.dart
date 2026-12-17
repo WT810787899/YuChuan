@@ -1,16 +1,17 @@
-import 'dart:async';
-import 'dart:io' show Directory, File, Platform;
+import 'dart:async' show Timer, unawaited;
+
+import 'dart:io' show Directory, File, FileSystemEntity, FileSystemEntityType; // Platform 已不再使用，留在 show 列表里会让 build_windows.ps1 的 dart analyze 失败（fatal_infos）
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/gestures.dart' show kSecondaryButton;
 import 'package:flutter/material.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/services.dart';
-import 'package:pasteboard/pasteboard.dart';
 
 import '../app_state.dart';
 import '../appearance.dart';
 import '../models.dart';
+import '../services/clipboard_files.dart';
 import '../services/platform_channel.dart';
 import 'chat_list.dart';
 import 'device_icons.dart';
@@ -45,6 +46,14 @@ class _ChatPageState extends State<ChatPage> {
 
   /// 多选模式下已选中的消息 id（空 = 非多选模式）。
   final Set<String> _selected = {};
+
+  /// 框选到的文字（SelectionArea 的 onSelectionChanged 回填）。
+  /// 右键菜单的「复制选中文字」读它 —— `SelectableRegionState` 没有公开
+  /// 取选中文本的方法，只能靠回调缓存。
+  String _selectedText = '';
+
+  /// 用来收起选区（复制完就清掉，不留一条高亮在页面上）。
+  final _selectionKey = GlobalKey<SelectionAreaState>();
 
   bool get _selecting => _selected.isNotEmpty;
 
@@ -140,14 +149,13 @@ class _ChatPageState extends State<ChatPage> {
   }
 
   bool _onHardwareKey(KeyEvent event) {
+    // 仅拦截 Enter 用于发送消息；Ctrl/Cmd 快捷键统一交给 EditableText
+    // 内建的 Shortcuts/Actions 系统处理，避免双重写入剪贴板导致文本加倍。
     if (event is! KeyDownEvent) return false;
-    // T5.4：Ctrl+V 粘贴发送（图片/文件/文本三类；文本自己插入以替代默认粘贴）
-    if (event.logicalKey == LogicalKeyboardKey.keyV &&
-        (HardwareKeyboard.instance.isControlPressed ||
-            HardwareKeyboard.instance.isMetaPressed)) {
-      if (!_focusNode.hasFocus) return false;
-      // 中文输入法组合中放行，避免干扰候选
-      if (_ctrl.value.composing.isValid) return false;
+    // Ctrl+V 而剪贴板里是**文件**：EditableText 的粘贴只认纯文本，
+    // 资源管理器复制文件时剪贴板没有 CF_UNICODETEXT，它什么都插不进去 ——
+    // 用户看到的就是「外面复制、里面粘贴没反应」。这里改成直接发送文件。
+    if (_isPasteFilesShortcut(event)) {
       unawaited(_pasteFromClipboard());
       return true;
     }
@@ -155,68 +163,80 @@ class _ChatPageState extends State<ChatPage> {
     if (!_focusNode.hasFocus || HardwareKeyboard.instance.isShiftPressed) {
       return false;
     }
-    // Let the IME commit an in-progress composition (e.g. Chinese pinyin).
+    // 按住 Ctrl/Cmd 时放行（由 EditableText 内建 Shortcuts 处理，如 Ctrl+Enter 换行）
+    if (HardwareKeyboard.instance.isControlPressed ||
+        HardwareKeyboard.instance.isMetaPressed) {
+      return false;
+    }
+    // 中文输入法组合中放行，避免干扰候选
     if (_ctrl.value.composing.isValid) return false;
     _send();
     return true;
   }
 
-  /// Ctrl+V：优先文件（资源管理器复制）→ 图片位图（截图）→ 文本（自行插入）。
+  /// Ctrl+V / Cmd+V（不带 Shift/Alt）且剪贴板里确实是**文件**时返回 true。
+  /// 纯文本粘贴照旧交给 EditableText 内建的 Shortcuts，不动。
+  bool _isPasteFilesShortcut(KeyEvent event) {
+    if (event.logicalKey != LogicalKeyboardKey.keyV) return false;
+    final kb = HardwareKeyboard.instance;
+    if (kb.isShiftPressed || kb.isAltPressed) return false;
+    if (!kb.isControlPressed && !kb.isMetaPressed) return false;
+    // 焦点在别的输入框（搜索/备注/弹窗）时放行，那是它的 Ctrl+V。
+    if (_focusInOtherEditable()) return false;
+    return ClipboardFiles.hasFilesSync();
+  }
+
+  /// 焦点是否落在**别的**可编辑控件上（搜索框、备注框、对话框输入框）。
+  /// 那种情况下 Ctrl+V 是给那个控件的，聊天页不该抢。
+  bool _focusInOtherEditable() {
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary == null || primary == _focusNode) return false;
+    final ctx = primary.context;
+    if (ctx == null) return false;
+    // primaryFocus.context 是 EditableText 内部那个 Focus 的 element，
+    // EditableText 是它的**祖先**（Focus 在 EditableText 的 build 里才创建），
+    // 所以往上找 EditableText（搜索框/备注框/弹窗输入框都会命中）。
+    var inEditable = false;
+    ctx.visitAncestorElements((element) {
+      if (element.widget is EditableText) {
+        inEditable = true;
+        return false;
+      }
+      return true;
+    });
+    return inEditable;
+  }
+
+  /// 键盘粘贴：把剪贴板里的文件/文件夹直接发出去。
+  Future<void> _pasteFilesFromClipboard() async {
+    final paths = await ClipboardFiles.read();
+    if (paths.isEmpty || !mounted) return;
+    await _sendPaths(paths, from: '剪贴板');
+  }
+
+  /// Ctrl+V 的统一入口（只在剪贴板里有 CF_HDROP 时才会走到）。
+  ///
+  /// 剪贴板里可能同时有文本和文件（Office 复制表格就带 FileGroupDescriptor）。
+  /// 有文本时按「文本粘贴」补进输入框，绝不因为顺手发了文件把文本吞掉；
+  /// 纯文件（资源管理器 Ctrl+C）才走发送。
   Future<void> _pasteFromClipboard() async {
-    try {
-      // 1) 文件路径（Explorer 里复制的文件）
-      final files = await Pasteboard.files();
-      if (files.isNotEmpty) {
-        for (final path in files) {
-          if (path.isEmpty || !File(path).existsSync()) continue;
-          final lower = path.toLowerCase();
-          final isImage = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']
-              .any(lower.endsWith);
-          await _state.sendFilePath(
-            path,
-            kind: isImage ? MessageKind.image : MessageKind.file,
-          );
-        }
-        return;
-      }
-      // 2) 位图数据（截图复制）
-      final image = await Pasteboard.image;
-      if (image != null && image.isNotEmpty) {
-        final dir = Directory.systemTemp.createTempSync('yuchuan_paste');
-        final path =
-            '${dir.path}${Platform.pathSeparator}粘贴图片_${DateTime.now().millisecondsSinceEpoch}.png';
-        File(path).writeAsBytesSync(image);
-        await _state.sendFilePath(path, kind: MessageKind.image);
-        return;
-      }
-      // 3) 文本：默认粘贴已被本 handler 吞掉，这里自己插到光标处
-      final clipboard = await Clipboard.getData(Clipboard.kTextPlain);
-      final text = clipboard?.text ?? '';
-      if (text.isEmpty) return;
-      final value = _ctrl.value;
-      final selection = value.selection;
-      if (selection.isValid && selection.isCollapsed) {
-        final start = selection.start;
-        final newText = value.text.replaceRange(start, start, text);
-        _ctrl.value = TextEditingValue(
-          text: newText,
-          selection: TextSelection.collapsed(offset: start + text.length),
-        );
-      } else if (selection.isValid) {
-        final newText =
-            value.text.replaceRange(selection.start, selection.end, text);
-        _ctrl.value = TextEditingValue(
-          text: newText,
-          selection: TextSelection.collapsed(
-              offset: selection.start + text.length),
-        );
-      } else {
-        _ctrl.text = value.text + text;
-      }
-      _syncDraft();
-    } catch (e) {
-      _showSnack('粘贴失败：$e');
+    final data = await Clipboard.getData('text/plain');
+    final text = data?.text;
+    if (text != null && text.isNotEmpty) {
+      final sel = _ctrl.selection;
+      final base = _ctrl.text;
+      final at = sel.isValid ? sel.start : base.length;
+      final end = sel.isValid ? sel.end : base.length;
+      _ctrl.value = TextEditingValue(
+        text: base.replaceRange(at, end, text),
+        selection: TextSelection.collapsed(offset: at + text.length),
+      );
+      _focusNode.requestFocus();
+      return;
     }
+    final paths = await ClipboardFiles.read();
+    if (paths.isEmpty || !mounted) return;
+    await _sendPaths(paths, from: '剪贴板');
   }
 
   @override
@@ -425,8 +445,36 @@ class _ChatPageState extends State<ChatPage> {
               else
                 GestureDetector(
                   behavior: HitTestBehavior.translucent,
-                  onTap: () => _focusNode.unfocus(),
-                  child: ListView.builder(
+                  onTap: () {
+                    _focusNode.unfocus();
+                    // 点空白处 = 放弃这次框选
+                    if (_selectedText.isNotEmpty) _selectedText = '';
+                  },
+                  // 框选文字：桌面端按住左键在消息区拖出一块选择范围，
+                  // 松手后可以 Ctrl+C 复制（也可右键复制）。
+                  //
+                  // 用 SelectionArea 而不是把每个气泡换成 SelectableText：
+                  // 前者支持**跨气泡**框选（连着几条消息一起选），后者只能
+                  // 一条一条选，而且会打乱气泡内部已有的手势（长按菜单、
+                  // 链接点击、图片点击预览）。
+                  child: SelectionArea(
+                    key: _selectionKey,
+                    // 选区变化只做一件事：把选中的文字存下来，
+                    // 供气泡右键菜单里的「复制选中」使用。
+                    //
+                    // **只在非空时更新**：右键按下时框架可能先把选区折叠，
+                    // 那一下会回调 null；如果照单全收，紧接着弹出的气泡菜单里
+                    // 「复制选中」就凭空消失了。清空交给「复制完」和「点空白处」。
+                    onSelectionChanged: (content) {
+                      final t = content?.plainText ?? '';
+                      if (t.isNotEmpty) _selectedText = t;
+                    },
+                    // **不额外弹任何菜单**：框架自带的文本选择工具栏
+                    //（复制/全选/分享/搜索）在这里一律换成零尺寸。
+                    // 右键菜单只有气泡那一个，条目由 _showMessageMenu 决定 ——
+                    // 框选之后它会多出一项「复制选中」。
+                    contextMenuBuilder: (_, __) => const SizedBox.shrink(),
+                    child: ListView.builder(
                     controller: _scroll,
                     reverse: true,
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -439,6 +487,12 @@ class _ChatPageState extends State<ChatPage> {
                         msg: msg,
                         device: conv.device,
                         selected: _selected.contains(msg.id),
+                        selectionTextOf: () => _selectedText,
+                        onClearSelection: () {
+                          _selectedText = '';
+                          _selectionKey.currentState?.selectableRegion
+                              .clearSelection();
+                        },
                         onStartSelect: () {
                           tapFeedback();
                           setState(() => _selected.add(msg.id));
@@ -465,6 +519,7 @@ class _ChatPageState extends State<ChatPage> {
                             : null,
                       );
                     },
+                    ),
                   ),
                 ),
               // 上翻看历史时来了新消息：悬浮按钮回到最新（PLAN §3.5 P1）
@@ -496,6 +551,7 @@ class _ChatPageState extends State<ChatPage> {
             onFile: () => _pickAndSend(image: false),
             onImage: () => _pickAndSend(image: true),
             onFolder: _pickAndSendFolder,
+            onClipboardFiles: _pasteFilesFromClipboard,
           ),
       ],
       ),
@@ -506,18 +562,57 @@ class _ChatPageState extends State<ChatPage> {
   Future<void> _onDragDone(DropDoneDetails details) async {
     final files = details.files;
     if (files.isEmpty) return;
+    final paths = <String>[];
     for (final file in files) {
-      final path = file.path;
-      if (path.isEmpty) continue;
-      final lower = path.toLowerCase();
+      if (file.path.isNotEmpty) paths.add(file.path);
+    }
+    if (paths.isEmpty) return;
+    await _sendPaths(paths, from: '拖拽');
+  }
+
+  /// 一批本地路径（拖拽 / 剪贴板粘贴）→ 真实发送。
+  ///
+  /// 文件夹会被递归展开，文件名带 `文件夹»子目录»文件名` 前缀，
+  /// 与 `_pickAndSendFolder` 走同一套编码，对端收到后还原同样的目录结构。
+  Future<void> _sendPaths(List<String> paths, {required String from}) async {
+    final jobs = <({String path, String? override})>[];
+    var skipped = 0;
+    for (final path in paths) {
+      final type = FileSystemEntity.typeSync(path);
+      if (type == FileSystemEntityType.directory) {
+        final root = Directory(path);
+        final rootName = root.uri.pathSegments.where((s) => s.isNotEmpty).last;
+        for (final f in root.listSync(recursive: true)) {
+          if (f is! File) continue;
+          final rel = f.path
+              .substring(root.path.length)
+              .replaceAll('\\', '/')
+              .replaceFirst(RegExp(r'^[/]+'), '');
+          final encoded =
+              [rootName, ...rel.split('/')].join(AppState.kFolderSep);
+          jobs.add((path: f.path, override: encoded));
+        }
+      } else if (type == FileSystemEntityType.file) {
+        jobs.add((path: path, override: null));
+      } else {
+        skipped++;
+      }
+    }
+    if (jobs.isEmpty) {
+      _showSnack(skipped > 0 ? '$from里的路径已不存在' : '$from里没有文件');
+      return;
+    }
+    _showSnack('从$from发送 ${jobs.length} 个文件');
+    for (final job in jobs) {
+      final lower = job.path.toLowerCase();
       final isImage = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']
           .any(lower.endsWith);
       await _state.sendFilePath(
-        path,
+        job.path,
         kind: isImage ? MessageKind.image : MessageKind.file,
+        fileNameOverride: job.override,
       );
     }
-    _showSnack('已发送 ${files.length} 个文件');
   }
 
   List<_Item> _buildItems(List<ChatMessage> msgs) {
@@ -551,6 +646,43 @@ class _ChatPageState extends State<ChatPage> {
   /// 多选操作条：转发 / 删除 / 取消。
   Widget _buildSelectionBar(Conversation conv) {
     final scheme = Theme.of(context).colorScheme;
+    // 「取消全部传输」的作用域：选中项里还没结束的传输。
+    // 判定与气泡菜单里的「取消传输」逐字一致（progress<1 且没失败），
+    // 否则会出现「菜单里能取消、多选条点了没反应」的分裂。
+    final pendingTransfers = conv.messages
+        .where((m) => _selected.contains(m.id))
+        .where((m) => m.progress < 1 && !m.failed)
+        .toList();
+    // 窄屏（手机）容不下三个「图标+文字」按钮：降级成紧凑纯文字按钮。
+    // 计数文本改用 Expanded 吸收压缩，Row 在任何宽度下都不会溢出。
+    final narrow = MediaQuery.of(context).size.width < 560;
+
+    Widget action({
+      required IconData icon,
+      required String label,
+      required VoidCallback? onPressed,
+    }) {
+      if (narrow) {
+        return TextButton(
+          style: TextButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            minimumSize: const Size(0, 36),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            textStyle: const TextStyle(
+                fontSize: 12.5, fontWeight: FontWeight.w600),
+          ),
+          onPressed: onPressed,
+          child: Text(label),
+        );
+      }
+      return TextButton.icon(
+        icon: Icon(icon, size: 18),
+        label: Text(label),
+        onPressed: onPressed,
+      );
+    }
+
     return Container(
       padding: const EdgeInsets.fromLTRB(14, 8, 8, 10),
       color: scheme.primaryContainer.withValues(alpha: 0.55),
@@ -558,19 +690,29 @@ class _ChatPageState extends State<ChatPage> {
         top: false,
         child: Row(
           children: [
-            Text(
-              '${_selected.length} 条已选',
-              style: const TextStyle(fontWeight: FontWeight.w700),
+            Expanded(
+              child: Text(
+                '${_selected.length} 条已选',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
-            const Spacer(),
-            TextButton.icon(
-              icon: const Icon(Icons.forward, size: 18),
-              label: const Text('转发'),
+            action(
+              icon: Icons.forward,
+              label: '转发',
               onPressed: _forwardSelected,
             ),
-            TextButton.icon(
-              icon: const Icon(Icons.delete_outline, size: 18),
-              label: const Text('删除'),
+            action(
+              icon: Icons.cancel_outlined,
+              label: '取消全部传输',
+              // 没有未完成传输时置灰：不给一个点了只会弹提示的假按钮。
+              onPressed:
+                  pendingTransfers.isEmpty ? null : _cancelSelectedTransfers,
+            ),
+            action(
+              icon: Icons.delete_outline,
+              label: '删除',
               onPressed: _deleteSelected,
             ),
             TextButton(
@@ -631,15 +773,6 @@ class _ChatPageState extends State<ChatPage> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 14, 16, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text('转发到',
-                    style: TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w700)),
-              ),
-            ),
             for (final d in contacts)
               ListTile(
                 leading: DeviceAvatar(device: d, radius: 16),
@@ -669,6 +802,30 @@ class _ChatPageState extends State<ChatPage> {
     _snack('已删除 ${picked.length} 条');
   }
 
+  /// 多选条上的「取消全部传输」：一次性撤掉选中项里所有未完成的传输。
+  ///
+  /// 走的是与单条「取消传输」同一个入口（[AppState.cancelTransfer]），
+  /// 台账、发件箱撤回、磁盘清理这些副作用一条都不会少 —— 只是批量执行。
+  Future<void> _cancelSelectedTransfers() async {
+    final conv = _conv;
+    final picked = conv.messages
+        .where((m) => _selected.contains(m.id))
+        .where((m) => m.progress < 1 && !m.failed)
+        .toList();
+    if (picked.isEmpty) {
+      _snack('选中的消息里没有正在传输的卡片');
+      return;
+    }
+    for (final m in picked) {
+      await AppState.instance.cancelTransfer(m);
+    }
+    if (!mounted) return;
+    // 被取消的卡片已经从会话里摘掉了，选中集合里的残 id 一并清掉：
+    // 否则多选条会继续显示「N 条已选」而屏幕上一个都找不到。
+    setState(() => _selected.removeAll(picked.map((m) => m.id)));
+    _snack('已取消 ${picked.length} 个传输');
+  }
+
   void _snack(String text) => _showSnack(text);
 
   /// 头部内容筛选菜单。
@@ -679,15 +836,6 @@ class _ChatPageState extends State<ChatPage> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 14, 16, 4),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text('筛选消息内容',
-                    style:
-                        TextStyle(fontSize: 14, fontWeight: FontWeight.w700)),
-              ),
-            ),
             for (final (value, icon) in const [
               ('all', Icons.all_inclusive),
               ('text', Icons.text_fields_outlined),
@@ -769,6 +917,8 @@ class _MessageRow extends StatefulWidget {
     this.onToggleSelect,
     this.onStartSelect,
     this.onForward,
+    this.selectionTextOf,
+    this.onClearSelection,
   });
 
   final ChatMessage msg;
@@ -781,6 +931,16 @@ class _MessageRow extends StatefulWidget {
   /// 菜单里的「多选 / 转发」由父级（聊天页）实现。
   final VoidCallback? onStartSelect;
   final VoidCallback? onForward;
+
+  /// 读当前框选到的文字。
+  ///
+  /// **必须是回调而不是 String**：选区变化只在 `_ChatPageState` 里改字段、
+  /// 不 setState（每拖一下都重建整个列表太贵），所以本行 widget 拿不到
+  /// 新值 —— 传值的话菜单永远读到空串，「复制选中」就永远不出现。
+  final String Function()? selectionTextOf;
+
+  /// 复制完清掉选区与缓存（由父级实现）。
+  final VoidCallback? onClearSelection;
 
   @override
   State<_MessageRow> createState() => _MessageRowState();
@@ -1122,6 +1282,21 @@ class _MessageRowState extends State<_MessageRow> {
     final state = AppState.instance;
     final actions = <IconMenuAction>[];
 
+    // 框选了文字 → 菜单第一项就是「复制选中」。
+    // 位置在「复制」之前：框选时用户的目的就是复制这一段，而不是整条消息。
+    final selectedText = widget.selectionTextOf?.call() ?? '';
+    if (selectedText.trim().isNotEmpty) {
+      actions.add(IconMenuAction(
+        id: 'copySelection',
+        label: '复制选中',
+        icon: Icons.content_copy_outlined,
+        run: () async {
+          await Clipboard.setData(ClipboardData(text: selectedText));
+          widget.onClearSelection?.call();
+          _snack('已复制选中文字');
+        },
+      ));
+    }
 
     if (m.kind == MessageKind.text && m.text.isNotEmpty) {
       actions.add(IconMenuAction(
@@ -1436,8 +1611,11 @@ class _FileBubbleState extends State<_FileBubble> {
                                 : (m.progress == 0 &&
                                         m.state == SendState.sending
                                     // 还没有任何字节被确认，但传输已注册 →
-                                    // 大概率在算 blake3 哈希（大文件会卡几秒）。
-                                    ? '计算校验值… ${formatBytes(m.fileSize)}'
+                                    // 传输已注册但还没有字节被确认：正在开流。
+                                    // 现在内容 id 是采样哈希（固定 1MB，与文件大小
+                                    // 无关），这一瞬间几乎察觉不到，所以不再写
+                                    // 「计算校验值…」——那句话会让人以为卡在校验上。
+                                    ? '准备发送… ${formatBytes(m.fileSize)}'
                                     : '${(m.progress * 100).toStringAsFixed(0)}% · ${formatBytes((m.fileSize * m.progress).toInt())} / ${formatBytes(m.fileSize)}')),
                         style: TextStyle(
                           fontSize: 11,
@@ -1528,39 +1706,21 @@ class _FileBubbleState extends State<_FileBubble> {
   }
 
   /// 长按（安卓）/ 右键（桌面）：文件专属操作，全部带图标。
+  ///
+  /// 条目与顺序**对齐文字气泡的 `_showMessageMenu`**（用户反馈：传输中/失败
+  /// 的文件卡片菜单项残缺，看起来像另一个菜单）。文件没有「复制文字」，
+  /// 所以从「打开文件」开始；其余——取消传输 / 重新发送 / 转发 / 多选 / 删除——
+  /// 一项都不因为「还在传」而被藏掉：菜单项不该随进度跳变，用户点开菜单时
+  /// 手上的动作是固定的，藏项只会让他以为功能坏了。
   Future<void> _showFileMenu() async {
     final state = AppState.instance;
     final path = state.localFilePath(m);
+    // 传输中：progress<1 且没失败（与卡片上的进度环同一个判据）。
+    final transferring = _active;
     final actions = <IconMenuAction>[
-      // 转发：与文字气泡菜单一致（用户反馈文件气泡缺这项）
-      if (!_active)
-        IconMenuAction(
-          id: 'forward',
-          label: '转发',
-          icon: Icons.forward,
-          run: () async {
-            final cb = widget.onForward;
-            if (cb != null) cb();
-          },
-        ),
-      // 多选：与前面几项一致（用户要求：所有类型气泡都要有多选菜单）。
-      // 传输中不提供 —— 与「转发」同样只在完成态可用。
-      if (!_active && widget.onStartSelect != null)
-        IconMenuAction(
-          id: 'multi',
-          label: '多选',
-          icon: Icons.checklist,
-          run: () async => widget.onStartSelect!(),
-        ),
-      // 完成态也可重新发送（用户要求与文字气泡对齐）
-      if (!_active && !m.failed && m.fromMe && m.filePath.isNotEmpty)
-        IconMenuAction(
-          id: 'resend',
-          label: '重新发送',
-          icon: Icons.refresh,
-          run: () async => state.retryTransfer(m),
-        ),
-      if (path.isNotEmpty && !_active) ...[
+      // 打开类：本地真有这个文件才给（出站卡片传输中源文件就在本地，照样能打开；
+      // 入站未完成的落盘路径还不存在，自动不出这两项）。
+      if (path.isNotEmpty && File(path).existsSync()) ...[
         IconMenuAction(
           id: 'open',
           label: '打开文件',
@@ -1580,7 +1740,9 @@ class _FileBubbleState extends State<_FileBubble> {
           },
         ),
       ],
-      if (_active)
+      // 传输中 → 取消；否则只要还能拿到源文件（自己发的）或已经失败（两边都能
+      // 重来）就给「重新发送」。两者互斥，和文字气泡的分支形状一致。
+      if (transferring)
         IconMenuAction(
           id: 'cancel',
           label: '取消传输',
@@ -1590,16 +1752,31 @@ class _FileBubbleState extends State<_FileBubble> {
             if (mounted) _snack('已取消传输 ${m.fileName}');
           },
         )
-      else if (m.failed)
+      else if (m.failed || (m.fromMe && m.filePath.isNotEmpty))
         IconMenuAction(
-          id: 'retry',
+          id: 'resend',
           label: '重新发送',
           icon: Icons.refresh,
           run: () => state.retryTransfer(m),
         ),
+      // 转发 / 多选：完成态、传输中、失败态**一律给**（用户反馈的重点）。
+      if (widget.onForward != null)
+        IconMenuAction(
+          id: 'forward',
+          label: '转发',
+          icon: Icons.forward,
+          run: () async => widget.onForward!(),
+        ),
+      if (widget.onStartSelect != null)
+        IconMenuAction(
+          id: 'multi',
+          label: '多选',
+          icon: Icons.checklist,
+          run: () async => widget.onStartSelect!(),
+        ),
       IconMenuAction(
         id: 'delete',
-        label: '删除这条消息',
+        label: '删除',
         icon: Icons.delete_outline,
         run: () async {
           state.deleteMessage(m);
@@ -1608,8 +1785,7 @@ class _FileBubbleState extends State<_FileBubble> {
       ),
     ];
 
-    final picked =
-        await showIconMenu(context, actions: actions, header: m.fileName, anchor: _menuPos);
+    final picked = await showIconMenu(context, actions: actions, anchor: _menuPos);
     if (picked == null) return;
     for (final a in actions) {
       if (a.id == picked) {
@@ -1632,7 +1808,7 @@ class _FileBubbleState extends State<_FileBubble> {
 /// 图片气泡（T5.1）：有本地文件 → `Image.file` 解码 400px 缩略图
 /// （cacheWidth 控制解码尺寸，imageCache 缓存不重复解码，PLAN §3.6-3）；
 /// 传输中/文件缺失 → 占位渐变 + 进度环。
-class _ImageBubble extends StatelessWidget {
+class _ImageBubble extends StatefulWidget {
   const _ImageBubble({
     required this.msg,
     this.selecting = false,
@@ -1659,6 +1835,21 @@ class _ImageBubble extends StatelessWidget {
   /// `showIconMenu` 只能回落到整行中心 —— 菜单不贴鼠标。
   final GestureTapDownCallback? onSecondaryTapDown;
 
+  @override
+  State<_ImageBubble> createState() => _ImageBubbleState();
+}
+
+/// 图片气泡的状态。
+///
+/// 为什么必须是 Stateful：传输中的卡片要能**就地取消** —— 鼠标悬到卡片
+/// 上时右上角浮出取消按钮（用户要求：控件长在预览卡片本身上，不必先
+/// 长按/右键去菜单里找）。悬浮态是纯本地 UI 状态，只能住在 State 里。
+class _ImageBubbleState extends State<_ImageBubble> {
+  /// 鼠标是否悬在这张卡片上。触屏端没有 hover，退化为长按菜单里的取消。
+  bool _hovered = false;
+
+  ChatMessage get msg => widget.msg;
+
   /// 本地路径：发送方=源文件；接收方=收件目录里按文件名找（含重名编号）。
   String? get _localPath => AppState.instance.localImagePath(msg);
 
@@ -1667,7 +1858,18 @@ class _ImageBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final transferring = msg.progress < 1 && !msg.failed;
-    return GestureDetector(
+    // 悬浮取消只在「传输中 + 非多选」出现：多选态整张卡片是勾选热区，
+    // 再叠一个取消按钮会把点击语义搅乱。
+    final showCancel = transferring && !widget.selecting;
+    return MouseRegion(
+      // 不拦截点击，只用来驱动取消按钮的浮现/淡出。
+      onEnter: (_) {
+        if (!_hovered) setState(() => _hovered = true);
+      },
+      onExit: (_) {
+        if (_hovered) setState(() => _hovered = false);
+      },
+      child: GestureDetector(
       // 多选态：图片气泡**自己**把单击 / 长按 / 右键三路全部注销
       // （onTap / onLongPress / onSecondaryTapDown / onSecondaryTap 全为
       // null），点按语义整个让给外层行的「勾选/取消」。
@@ -1676,19 +1878,20 @@ class _ImageBubble extends StatelessWidget {
       // `selecting` 上，它的 `onLongPress` 在多选态**照样**弹菜单
       // （见 _FileBubbleState.build）。所以这里不能写「与文件卡片同一套
       // 约定」，那是与原码不符的描述（原注释的毛病，已改正）。
-      onTap: selecting
+      onTap: widget.selecting
           ? null
           : () {
               if (transferring) return;
               _openPreview(context);
             },
-      onLongPress: selecting ? null : onMenu,
+      onLongPress: widget.selecting ? null : widget.onMenu,
       // A1：右键落点必须由本层记录。快速右键在手势竞技场里判给最深的
       // 识别器，外层 `_MessageRow.onSecondaryTapDown` 收不到，`_menuPos`
       // 会保持 null，菜单只能回落到整行中心（不贴鼠标）。
       // 做法与 `_FileBubble:1309` 同一套：本层记落点 → 交给菜单当锚点。
-      onSecondaryTapDown: selecting ? null : onSecondaryTapDown,
-      onSecondaryTap: selecting ? null : onMenu,
+      onSecondaryTapDown:
+          widget.selecting ? null : widget.onSecondaryTapDown,
+      onSecondaryTap: widget.selecting ? null : widget.onMenu,
       child: Hero(
         tag: 'img-${msg.id}',
         // 图片：圆角 + 细边框，按原始比例完整显示（不裁剪）。
@@ -1746,12 +1949,55 @@ class _ImageBubble extends StatelessWidget {
                       ),
                     ),
                   ),
+                // 悬浮取消：控件长在卡片本身上（右上角），点一下就地撤掉
+                // 这次传输 —— 不必先长按/右键把菜单翻出来（用户要求）。
+                // 用 AnimatedOpacity + IgnorePointer：淡出后指针立刻穿透，
+                // 不会留下一个隐形按钮挡住下面的点击。
+                if (showCancel)
+                  Positioned(
+                    top: 6,
+                    right: 6,
+                    child: AnimatedOpacity(
+                      duration: const Duration(milliseconds: 120),
+                      opacity: _hovered ? 1 : 0,
+                      child: IgnorePointer(
+                        ignoring: !_hovered,
+                        child: _cancelButton(),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
         ),
       ),
+      ),
     );
+  }
+
+  /// 悬浮取消按钮：半透明黑圆底 + 白叉，贴在卡片右上角。
+  Widget _cancelButton() => Tooltip(
+        message: '取消传输',
+        child: Material(
+          color: Colors.black.withValues(alpha: 0.55),
+          shape: const CircleBorder(),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: _cancelTransfer,
+            child: const SizedBox(
+              width: 26,
+              height: 26,
+              child: Icon(Icons.close, size: 16, color: Colors.white),
+            ),
+          ),
+        ),
+      );
+
+  /// 就地取消这次传输：与气泡菜单、多选条走同一个入口，副作用一致。
+  Future<void> _cancelTransfer() async {
+    await AppState.instance.cancelTransfer(msg);
+    if (!mounted) return;
+    OsdToast.info(context, '已取消传输 ${msg.fileName}');
   }
 
   static Widget _placeholder(String fileName) => DecoratedBox(
@@ -1850,6 +2096,7 @@ class _InputBar extends StatefulWidget {
     required this.onFile,
     required this.onImage,
     required this.onFolder,
+    required this.onClipboardFiles,
   });
 
   final TextEditingController controller;
@@ -1859,13 +2106,35 @@ class _InputBar extends StatefulWidget {
   final VoidCallback onImage;
   final VoidCallback onFolder;
 
+  /// 剪贴板里是文件时走这条：直接把文件发出去（粘贴纯文本走不到这里）。
+  final Future<void> Function() onClipboardFiles;
+
   @override
   State<_InputBar> createState() => _InputBarState();
 }
 
 class _InputBarState extends State<_InputBar> {
-  /// 右键点击位置（菜单贴着它弹出）。
+  /// 右键/长按位置（菜单贴着它弹出）。
   Offset? _menuPos;
+
+  /// Android 长按检测定时器。用 Listener 自己数时间，不进手势竞技场，
+  /// 因此不会和 TextField 内建的长按选区识别器互相抢手势。
+  Timer? _longPressTimer;
+
+  /// 长按起点：手指移开超过阈值就取消，避免滑动手势误弹菜单。
+  Offset _longPressDown = Offset.zero;
+
+  /// 菜单去重：Android 上「长按已有选区」会让 Listener 和
+  /// contextMenuBuilder 几乎同时触发，两道都弹就会叠两层。
+  /// 这个时间窗只放行第一次。
+  DateTime? _lastMenuAt;
+
+  /// 按下瞬间的选区快照。
+  ///
+  /// 安卓长按会先把选区折叠成光标（`TextSelection.collapsed`）再弹工具栏，
+  /// 等我们建菜单时 controller.selection 已经空了，「剪切/复制」凭空消失。
+  /// 所以按下时先存一份，建菜单时若实时选区已折叠就用它兜底。
+  TextSelection? _pressSelection;
 
   @override
   void initState() {
@@ -1875,8 +2144,18 @@ class _InputBarState extends State<_InputBar> {
 
   @override
   void dispose() {
+    _longPressTimer?.cancel();
     widget.controller.removeListener(_onChange);
     super.dispose();
+  }
+
+  /// 弹输入框菜单，带 400ms 去重（见 [_lastMenuAt]）。
+  void _maybeShowInputMenu(BuildContext context) {
+    final now = DateTime.now();
+    final last = _lastMenuAt;
+    if (last != null && now.difference(last).inMilliseconds < 400) return;
+    _lastMenuAt = now;
+    unawaited(_showInputMenu(context));
   }
 
   void _onChange() {
@@ -1926,53 +2205,110 @@ class _InputBarState extends State<_InputBar> {
               ),
               const SizedBox(width: 6),
               Expanded(
-                // 右键菜单：复制 / 全选 / 清空 / 粘贴 / 粘贴并发送（桌面）
-                child: Listener(
-                  // 用**裸指针事件**而不是 GestureDetector：TextField 内部自带
-                  // 手势识别器，右键会被它赢下（它要弹系统的选择工具栏），
-                  // 外层 GestureDetector 的 onSecondaryTap 永远收不到 ——
-                  // 这正是「输入栏的右键菜单一直没装上」的原因。
-                  // Listener 走指针路由、不参与手势竞技场，必定先收到。
-                  onPointerDown: YuChuanPlatform.isAndroid
-                      ? null
-                      : (e) {
-                          if ((e.buttons & kSecondaryButton) == 0) return;
-                          // 记住右键点，菜单贴着鼠标弹出（不偏移到元素中心）
-                          _menuPos = e.position;
-                          _showInputMenu(context);
-                        },
-                  child: TextField(
+                child: Builder(builder: (context) {
+                  // 平台判定同时看「真实运行平台」与「Theme 平台」：
+                  // 前者决定真实行为，后者让 widget 测试能 fake 平台
+                  //（test/mobile_input_focus_test.dart 用 ThemeData(platform:) 驱动）。
+                  // 只按 YuChuanPlatform 判断时，Windows 上的测试永远走桌面分支，
+                  // 「安卓不自动聚焦」这条契约就没法被钉住了。
+                  if (YuChuanPlatform.isAndroid ||
+                      Theme.of(context).platform == TargetPlatform.android) {
+                    // ---- Android：长按弹出的菜单必须和 PC 右键菜单完全一致 ----
+                    // 不用 Flutter 自带那套（各版本给的条目不一样，还有翻译/分享），
+                    // 条目统一由 [_inputMenuActions] 决定。
+                    // 有选区时长按 → contextMenuBuilder 被调用 → 换成零尺寸并转手
+                    // 弹我们的菜单；没有选区时不会走它，所以另用 Listener 兜底。
+                    final field = TextField(
+                      controller: widget.controller,
+                      focusNode: widget.focusNode,
+                      autofocus: false,
+                      minLines: 1,
+                      maxLines: AppearanceState.instance.inputMaxLines,
+                      style: const TextStyle(fontSize: 14),
+                      decoration: const InputDecoration(
+                        hintText: '输入消息…',
+                      ),
+                      // 有选区时长按会走这里：把系统工具栏换成零尺寸，
+                      // 再由它转手弹我们自己的菜单（见 [_AndroidInputContextMenu]）。
+                      contextMenuBuilder: (ctx, editableState) =>
+                          _AndroidInputContextMenu(
+                        onShow: () => _maybeShowInputMenu(context),
+                        editableState: editableState,
+                      ),
+                      onSubmitted: (_) {
+                        if (!widget.controller.value.composing.isValid) {
+                          widget.onSend();
+                        }
+                      },
+                    );
+                    // 空输入框长按不会触发 contextMenuBuilder（没有选区就没有
+                    // 工具栏可弹），所以这里用 Listener 自己数时间做长按检测。
+                    // Listener 不参与手势竞技场，不会抢 TextField 的选区手势。
+                    //
+                    // 600ms 刻意比框架自带的长按（约 500ms）慢一拍：有文字的
+                    // 输入框里让框架先选好词、再由 contextMenuBuilder 弹菜单，
+                    // 这样菜单里的「剪切/复制」一开始就是可用的；本定时器只在
+                    // 框架那条路没走通（空框、纯空白）时兜底。
+                    return Listener(
+                      onPointerDown: (e) {
+                        _longPressDown = e.position;
+                        // 锚点按下就记好：框架那条路（contextMenuBuilder）
+                        // 会比定时器先到，它也读 _menuPos，晚设就会用上一次的旧位置。
+                        _menuPos = e.position;
+                        // 选区也要在按下瞬间存一份（长按会把它折叠成光标）。
+                        _pressSelection = widget.controller.selection;
+                        _longPressTimer?.cancel();
+                        _longPressTimer = Timer(
+                          const Duration(milliseconds: 600),
+                          () {
+                            if (!mounted) return;
+                            _maybeShowInputMenu(context);
+                          },
+                        );
+                      },
+                      onPointerMove: (e) {
+                        // 手指滑开（滚动/拖手柄）就取消，别把滚动当长按。
+                        if ((e.position - _longPressDown).distance > 12) {
+                          _longPressTimer?.cancel();
+                        }
+                      },
+                      onPointerUp: (_) => _longPressTimer?.cancel(),
+                      onPointerCancel: (_) => _longPressTimer?.cancel(),
+                      child: field,
+                    );
+                  }
+                  // ---- 桌面：关掉自带的右键工具栏，用自定义右键菜单替代 ----
+                  final textField = TextField(
                     controller: widget.controller,
                     focusNode: widget.focusNode,
-                    // 桌面：打开会话即可直接打字；手机不自动聚焦（进聊天窗不自动
-                    // 弹软键盘，点输入区再弹）。用 Theme 平台判断，测试可 fake。
-                    autofocus:
-                        Theme.of(context).platform != TargetPlatform.android,
-                    // 桌面：关掉 TextField 自带的系统右键工具栏，
-                    // 否则会和我们的菜单同时弹出（两层菜单）。
-                    contextMenuBuilder: YuChuanPlatform.isAndroid
-                        ? null
-                        : (ctx, editableState) => const SizedBox.shrink(),
-                    // PC 默认两行高，手机保持一行（软键盘空间宝贵）
-                    minLines: YuChuanPlatform.isAndroid ? 1 : 2,
-                    // 最大行数可在「设置-界面-输入栏」里调（最多 12 行）
+                    autofocus: true,
+                    // 桌面内建右键菜单用 SizedBox.shrink 关掉，
+                    // 否则会和 _showInputMenu 同时弹出形成两层菜单。
+                    contextMenuBuilder: (ctx, editableState) =>
+                        const SizedBox.shrink(),
+                    minLines: 2,
                     maxLines: AppearanceState.instance.inputMaxLines,
                     style: const TextStyle(fontSize: 14),
-                    decoration: InputDecoration(
-                      // 桌面：Enter 发送 / Shift+Enter 换行；Android 用右侧发送钮
-                      hintText: Platform.isAndroid
-                          ? '输入消息…'
-                          : '输入消息，Enter 发送，Shift+Enter 换行',
+                    decoration: const InputDecoration(
+                      hintText: '输入消息，Enter 发送，Shift+Enter 换行',
                     ),
-                    // T5.6：多行框 Enter 由 _onHardwareKey 处理（带 IME 保护），
-                    // 这里的 onSubmitted 只作兜底（无障碍/IME 路径），同样避开组合态
                     onSubmitted: (_) {
                       if (!widget.controller.value.composing.isValid) {
                         widget.onSend();
                       }
                     },
-                  ),
-                ),
+                  );
+                  return Listener(
+                    onPointerDown: (e) {
+                      if ((e.buttons & kSecondaryButton) == 0) return;
+                      _menuPos = e.position;
+                      // 右键同样先存选区：弹菜单前还有一次异步剪贴板探测。
+                      _pressSelection = widget.controller.selection;
+                      _showInputMenu(context);
+                    },
+                    child: textField,
+                  );
+                }),
               ),
               const SizedBox(width: 10),
               AnimatedContainer(
@@ -1996,22 +2332,57 @@ class _InputBarState extends State<_InputBar> {
     );
   }
 
-  /// 输入框右键菜单：复制 / 全选 / 清空 / 粘贴 / 粘贴并发送（桌面）。
-  Future<void> _showInputMenu(BuildContext context) async {
+  /// 输入框菜单条目：剪切 / 复制 / 全选 / 清空 / 粘贴 / 粘贴并发送。
+  ///
+  /// **双端共用**：桌面右键菜单（[_showInputMenu]）和 Android 长按
+  /// 上下文菜单（[_InputContextMenu]）都从这里取条目，保证两端一致。
+  ///
+  /// [clipFileCount] 只影响「粘贴」的显示文案（>0 时提示是文件），
+  /// 真正执行时还会再探一次剪贴板，避免菜单弹出后剪贴板被改。
+  ///
+  /// [selection] 是**同步快照**：菜单弹出前后会 await 剪贴板（平台通道，
+  /// 至少一帧），这期间输入框可能失焦、选区被清掉，再去读 controller
+  /// 就只剩 collapsed ——「剪切/复制」会凭空消失。所以调用方必须在
+  /// 同步阶段把选区取好传进来。
+  List<IconMenuAction> _inputMenuActions({
+    int clipFileCount = 0,
+    TextSelection? selection,
+  }) {
     final c = widget.controller;
     final hasText = c.text.isNotEmpty;
-    final hasSelection = c.selection.start != c.selection.end;
-    final actions = <IconMenuAction>[
-      if (hasSelection)
+    final sel = selection ?? c.selection;
+    final selStart = sel.start;
+    final selEnd = sel.end;
+    final selText = sel.textInside(c.text);
+    final hasSelection = selStart != selEnd;
+    final hasClipFiles = clipFileCount > 0;
+    return <IconMenuAction>[
+      if (hasSelection) ...[
+        IconMenuAction(
+          id: 'cut',
+          label: '剪切',
+          icon: Icons.content_cut,
+          run: () async {
+            tapFeedback();
+            await Clipboard.setData(ClipboardData(text: selText));
+            final full = c.text;
+            // 文本在菜单弹出后可能被 IME 改过，越界就夹回合法范围。
+            final a = selStart.clamp(0, full.length);
+            final b = selEnd.clamp(0, full.length);
+            c.text = full.substring(0, a) + full.substring(b);
+            c.selection = TextSelection.collapsed(offset: a);
+          },
+        ),
         IconMenuAction(
           id: 'copy',
           label: '复制',
           icon: Icons.copy,
           run: () async {
             tapFeedback();
-            await Clipboard.setData(ClipboardData(text: c.selection.textInside(c.text)));
+            await Clipboard.setData(ClipboardData(text: selText));
           },
         ),
+      ],
       if (hasText)
         IconMenuAction(
           id: 'selectAll',
@@ -2034,9 +2405,14 @@ class _InputBarState extends State<_InputBar> {
       ),
       IconMenuAction(
         id: 'paste',
-        label: '粘贴',
-        icon: Icons.content_paste,
+        label: hasClipFiles ? '粘贴文件（$clipFileCount）' : '粘贴',
+        icon: hasClipFiles ? Icons.attach_file : Icons.content_paste,
         run: () async {
+          if (hasClipFiles) {
+            tapFeedback();
+            await widget.onClipboardFiles();
+            return;
+          }
           final data = await Clipboard.getData('text/plain');
           final t = data?.text;
           if (t == null || t.isEmpty) return;
@@ -2047,9 +2423,14 @@ class _InputBarState extends State<_InputBar> {
       ),
       IconMenuAction(
         id: 'pasteSend',
-        label: '粘贴并发送',
-        icon: Icons.playlist_add_check,
+        label: hasClipFiles ? '粘贴并发送文件' : '粘贴并发送',
+        icon: hasClipFiles ? Icons.send : Icons.playlist_add_check,
         run: () async {
+          if (hasClipFiles) {
+            tapFeedback();
+            await widget.onClipboardFiles();
+            return;
+          }
           final data = await Clipboard.getData('text/plain');
           final t = data?.text;
           if (t == null || t.isEmpty) return;
@@ -2059,10 +2440,90 @@ class _InputBarState extends State<_InputBar> {
         },
       ),
     ];
-    if (!mounted) return;
+  }
+
+  /// 桌面右键菜单：先探剪贴板（文件 vs 文本），再按 [_menuPos] 就地弹出。
+  Future<void> _showInputMenu(BuildContext context) async {
+    // **先同步快照选区**：下面的 ClipboardFiles.read() 要走平台通道，
+    // 至少一帧才回来，这期间输入框失焦会把选区清成 collapsed。
+    // 不先取，菜单里就只剩「全选/清空」，剪切复制全丢。
+    final live = widget.controller.selection;
+    final pressed = _pressSelection;
+    // 实时选区有内容就用实时（框架刚选中的那个词最准）；
+    // 已被折叠成光标时才退回按下瞬间的快照。
+    final selectionSnapshot = live.start != live.end
+        ? live
+        : (pressed != null && pressed.start != pressed.end ? pressed : live);
+    // 剪贴板里是**文件**（资源管理器复制/剪切）时，粘贴的语义应该是
+    // 「把文件发出去」：文本粘贴只认 CF_UNICODETEXT，此时读不到任何文本，
+    // 菜单项照旧点下去就是「没反应」。先探一次，按内容改菜单。
+    final clipFiles = await ClipboardFiles.read();
+    // 读剪贴板是异步的：之后还要用传入的 context 弹菜单，
+    // 必须按 context 自己的 mounted 判断（State.mounted 对不上这个 context）。
+    if (!context.mounted) return;
+    final actions = _inputMenuActions(
+      clipFileCount: clipFiles.length,
+      selection: selectionSnapshot,
+    );
+    // forcePopup：输入框菜单双端必须一致，不受「底部弹层」设置影响。
     await runIconMenuAction(
-      await showIconMenu(context, actions: actions, anchor: _menuPos),
+      await showIconMenu(
+        context,
+        actions: actions,
+        anchor: _menuPos,
+        forcePopup: true,
+      ),
       actions,
     );
   }
+}
+
+/// Android 长按输入框时，用**和 PC 右键完全一样**的菜单替换系统工具栏。
+///
+/// Flutter 的 `contextMenuBuilder` 在长按/选中后会被调用，返回的 widget
+/// 就是系统工具栏的内容。这里返回零尺寸盒子（系统工具栏等于不存在），
+/// 并在首帧后调用 [onShow] 弹出应用自己的菜单。
+///
+/// 为什么不用 Flutter 自带的 `AdaptiveTextSelectionToolbar`：它给的条目
+/// 由框架按平台和版本拼（有时只有 复制/粘贴，有时多出 翻译/分享），
+/// 用户要的是「双端一致」，所以条目必须由我们自己的
+/// `_InputBarState._inputMenuActions` 决定。
+class _AndroidInputContextMenu extends StatefulWidget {
+  const _AndroidInputContextMenu({
+    required this.onShow,
+    required this.editableState,
+  });
+
+  /// 弹出自定义菜单（内部走 [_InputBarState._showInputMenu]）。
+  final VoidCallback onShow;
+
+  /// 用来收起框架工具栏。**必须收**：`TextSelectionOverlay.showToolbar()`
+  /// 在工具栏已存在时直接 return，不会再调 contextMenuBuilder ——
+  /// 不收的话第二次长按就再也不弹我们的菜单了。
+  final EditableTextState editableState;
+
+  @override
+  State<_AndroidInputContextMenu> createState() =>
+      _AndroidInputContextMenuState();
+}
+
+class _AndroidInputContextMenuState extends State<_AndroidInputContextMenu> {
+  @override
+  void initState() {
+    super.initState();
+    // Flutter 每次真正「弹出工具栏」都会新建一个 OverlayEntry 装这个 widget，
+    // 所以 initState 就是「这一次长按」。
+    // 不能在 build 期间 push 路由，等这一帧画完再弹。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.onShow();
+      // 收掉框架工具栏（不动选区），保证下一次长按还能进来。
+      widget.editableState.hideToolbar();
+    });
+  }
+
+  // 系统工具栏本体换成零尺寸：不占位、不显示，菜单只有我们自己的那套。
+  // 选区手柄是另一层（selection handles），不受影响，仍可拖动选择。
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }

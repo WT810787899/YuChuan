@@ -11,6 +11,7 @@ import '../services/transfer_service.dart';
 import 'menus.dart';
 import 'open_with_sheet.dart';
 import 'osd_toast.dart';
+import 'share_target_dialog.dart';
 
 /// 文件 TAB：收发文件的另一个视图（消息里该有的气泡一条不少，这里是集中入口）。
 ///
@@ -845,8 +846,8 @@ class _FilesPageState extends State<FilesPage> {
       ),
     ];
     if (!mounted) return;
-    final picked = await showIconMenu(context,
-        actions: actions, header: file.uri.pathSegments.last, anchor: anchor);
+    final picked =
+        await showIconMenu(context, actions: actions, anchor: anchor);
     await runIconMenuAction(picked, actions);
   }
 
@@ -867,33 +868,12 @@ class _FilesPageState extends State<FilesPage> {
       _snack('还没有可发送的联系人，先去配对');
       return;
     }
-    final id = await showModalBottomSheet<String>(
-      context: context,
-      builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 14, 16, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text('发送到',
-                    style: TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w700)),
-              ),
-            ),
-            for (final d in contacts)
-              ListTile(
-                title: Text(d.name),
-                subtitle: Text(d.online ? '在线' : '离线'),
-                onTap: () {
-                  tapFeedback();
-                  Navigator.pop(sheetContext, d.id);
-                },
-              ),
-          ],
-        ),
-      ),
+    // 文件 TAB 的「转发」**永远走全局选人面板**：这是用户显式指定目标的操作，
+    // 不该被「默认接收人」这个隐式偏好改写（否则想发给别人时会被悄悄发错人）。
+    final id = await showShareTargetDialog(
+      context,
+      summaryFiles: [for (final f in files) f.path],
+      summaryText: '',
     );
     if (id == null) return;
     // 逐个发：每个文件单独走一次传输（同 peer 由 Rust 侧排队串行）
@@ -959,48 +939,13 @@ Widget _apkIconOrBox(File? cachedIcon, Color color, IconData icon) {
   );
 }
 /// 文件类型图标 + 颜色。
-(IconData, Color) _fileMeta(String path) {
-  switch (fileExt(path)) {
-    case 'png':
-    case 'jpg':
-    case 'jpeg':
-    case 'gif':
-    case 'webp':
-    case 'bmp':
-      return (Icons.image_outlined, const Color(0xFF8B5CF6));
-    case 'mp4':
-    case 'mkv':
-    case 'mov':
-    case 'avi':
-    case 'webm':
-      return (Icons.video_file_outlined, const Color(0xFFEF4444));
-    case 'mp3':
-    case 'wav':
-    case 'flac':
-    case 'aac':
-    case 'm4a':
-      return (Icons.audio_file_outlined, const Color(0xFFF59E0B));
-    case 'pdf':
-      return (Icons.picture_as_pdf_outlined, const Color(0xFFDC2626));
-    case 'doc':
-    case 'docx':
-      return (Icons.description_outlined, const Color(0xFF2563EB));
-    case 'xls':
-    case 'xlsx':
-    case 'csv':
-      return (Icons.table_chart_outlined, const Color(0xFF16A34A));
-    case 'zip':
-    case 'rar':
-    case '7z':
-    case 'tar':
-    case 'gz':
-      return (Icons.folder_zip_outlined, const Color(0xFF64748B));
-    case 'apk':
-      return (Icons.android, const Color(0xFF14B8A6));
-    default:
-      return (Icons.insert_drive_file_outlined, const Color(0xFF94A3B8));
-  }
-}
+///
+/// 直接委托给 `models.dart` 的 `extIcon` / `extColor` —— 气泡卡片、文件 TAB、
+/// 分享面板必须对同一个后缀给同一张图标，否则同一个 `exe` 在聊天里是终端蓝、
+/// 在文件页里是灰色通用文件，用户会以为是两个不同的东西。
+/// 新增后缀只改 `models.dart` 一处。
+(IconData, Color) _fileMeta(String path) =>
+    (extIcon(fileExt(path)), extColor(fileExt(path)));
 
 
 String _fmtSize(int bytes) => formatBytes(bytes);
@@ -1351,5 +1296,3 @@ Future<void> _openStandalone(File file, BuildContext context) async {
   // 横幅已删除：通知统一走 OSD
   OsdToast.info(context, msg);
 }
-
-

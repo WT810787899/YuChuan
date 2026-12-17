@@ -9,6 +9,7 @@ import '../app_state.dart';
 import '../appearance.dart';
 import '../main.dart';
 import '../services/platform_channel.dart';
+import '../services/update_checker.dart';
 import '../services/transfer_service.dart';
 import 'color_picker.dart';
 import 'menus.dart';
@@ -16,6 +17,9 @@ import 'osd_toast.dart';
 
 /// 作者主页（B站：音乐制作王某人）。
 const String kAuthorBilibili = 'https://space.bilibili.com/80192671';
+
+/// 源码仓库（与发布脚本 publish_release.ps1 用同一个仓库）。
+const String kRepoUrl = 'https://github.com/WT810787899/YuChuan';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
@@ -35,6 +39,25 @@ class _SettingsPageState extends State<SettingsPage> {
   /// 安卓实际收件落点：公共 `Download/雨传` 的真实路径（原生取回）。
   /// null = 还没取到/旧版原生 → 显示回落默认收件目录。
   String? _publicDir;
+
+  /// 检查更新：进行中标记与最近一次结果。
+  bool _updateChecking = false;
+  UpdateInfo? _updateInfo;
+
+  /// 查一次更新。默认关闭时不会自动调用；开启开关或点「重新检查」才走。
+  Future<void> _checkUpdateNow({required bool manual}) async {
+    if (_updateChecking) return;
+    setState(() => _updateChecking = true);
+    final info = await UpdateChecker.check();
+    if (!mounted) return;
+    setState(() {
+      _updateChecking = false;
+      _updateInfo = info;
+    });
+    if (info == null && manual) {
+      _snack('检查失败：无法连接 GitHub（网络受限或已限流）');
+    }
+  }
 
   /// 取公共收件目录路径（安卓；目录还不存在时原生照样返回路径字符串）。
   Future<void> _refreshPublicDir() async {
@@ -65,6 +88,12 @@ class _SettingsPageState extends State<SettingsPage> {
     unawaited(_refreshPublicDir());
     _refreshNotifyState();
     _refreshCtxMenuState();
+    // 检查更新**默认关闭**：只有用户之前显式打开过，启动时才查一次。
+    // flutter test 里不发真实网络请求（否则收尾会卡在 pending socket）。
+    if (AppState.instance.checkUpdatesEnabled &&
+        !Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(_checkUpdateNow(manual: false));
+    }
   }
 
   /// 右键菜单注册表键（HKCU，免管理员；卸载即删，可回滚）。
@@ -566,6 +595,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 value: a.useBottomSheetMenus,
                 onChanged: a.setUseBottomSheetMenus,
               ),
+              // 菜单磨砂：模糊半径 = 0 即关掉模糊（纯半透明底）。
+              _slider('菜单模糊', a.menuBlur, 0, 40, a.setMenuBlur,
+                  (v) => v <= 0 ? '关闭' : v.round().toString()),
+              _slider('菜单不透明度', a.menuOpacity, 0.3, 1, a.setMenuOpacity,
+                  (v) => '${(v * 100).round()}%'),
               const Divider(height: 1, indent: 16, endIndent: 16),
               SwitchListTile(
                 secondary: const Icon(Icons.animation),
@@ -887,6 +921,15 @@ class _SettingsPageState extends State<SettingsPage> {
                   value: _ctxMenu,
                   onChanged: _ctxBusy ? null : _setCtxMenu,
                 ),
+              // 右键发送后窗口被别的程序压着，用户看不到反馈 —— 默认自动切前台。
+              if (Platform.isWindows)
+                SwitchListTile(
+                  secondary: const Icon(Icons.flip_to_front),
+                  title: const Text('发送时自动切到前台'),
+                  subtitle: const Text('资源管理器右键发送后自动把雨传窗口提到最前'),
+                  value: state.autoShowOnShare,
+                  onChanged: state.setAutoShowOnShare,
+                ),
               const Divider(height: 1, indent: 16, endIndent: 16),
               ListTile(
                 leading: const Icon(Icons.speed_outlined),
@@ -949,7 +992,7 @@ class _SettingsPageState extends State<SettingsPage> {
         children: [
           const ListTile(
             leading: Icon(Icons.apps_outlined),
-            title: Text('雨传 YuChuan v1.0.0'),
+            title: Text('雨传 YuChuan v1.1.0'),
             subtitle: Text(
                 '局域网聊天 / 传文件工具 · Flutter + Rust · Android + Windows'),
           ),
@@ -970,6 +1013,75 @@ class _SettingsPageState extends State<SettingsPage> {
               size: 18,
               color: rustBridgeOk ? const Color(0xFF10B981) : scheme.outline,
             ),
+          ),
+          const Divider(height: 1, indent: 16, endIndent: 16),
+          // 检查更新：**默认关闭**。雨传主打不联网，主动外连必须由用户显式同意。
+          ListenableBuilder(
+            listenable: AppState.instance,
+            builder: (context, _) {
+              final state = AppState.instance;
+              return Column(
+                children: [
+                  SwitchListTile(
+                    secondary: const Icon(Icons.system_update_outlined),
+                    title: const Text('检查更新'),
+                    subtitle: const Text('启动时查询 GitHub 是否有新版本（默认关闭）'),
+                    value: state.checkUpdatesEnabled,
+                    onChanged: (v) {
+                      state.setCheckUpdatesEnabled(v);
+                      if (v) _checkUpdateNow(manual: false);
+                    },
+                  ),
+                  if (state.checkUpdatesEnabled)
+                    ListTile(
+                      leading: Icon(
+                        _updateChecking
+                            ? Icons.hourglass_top
+                            : (_updateInfo?.hasUpdate ?? false)
+                                ? Icons.new_releases_outlined
+                                : Icons.cloud_done_outlined,
+                        color: (_updateInfo?.hasUpdate ?? false)
+                            ? scheme.primary
+                            : scheme.outline,
+                      ),
+                      title: Text(
+                        _updateChecking
+                            ? '正在检查…'
+                            : (_updateInfo?.hasUpdate ?? false)
+                                ? '发现新版本 ${_updateInfo!.latestVersion}'
+                                : '已是最新版本',
+                      ),
+                      subtitle: _updateChecking
+                          ? null
+                          : Text(
+                              (_updateInfo?.hasUpdate ?? false)
+                                  ? '当前 $kAppVersion · 点击下载'
+                                  : '当前 $kAppVersion',
+                            ),
+                      trailing: (_updateInfo?.hasUpdate ?? false)
+                          ? const Icon(Icons.download_outlined, size: 18)
+                          : TextButton(
+                              onPressed: () => _checkUpdateNow(manual: true),
+                              child: const Text('重新检查'),
+                            ),
+                      onTap: (_updateInfo?.hasUpdate ?? false)
+                          ? () => UpdateChecker.openDownload(_updateInfo!)
+                          : null,
+                    ),
+                ],
+              );
+            },
+          ),
+          const Divider(height: 1, indent: 16, endIndent: 16),
+          ListTile(
+            leading: const Icon(Icons.code),
+            title: const Text('源码仓库'),
+            subtitle: const Text('WT810787899/YuChuan · 问题反馈与更新日志'),
+            trailing: const Icon(Icons.open_in_new, size: 17),
+            onTap: () async {
+              final err = await YuChuanPlatform.openUrl(kRepoUrl);
+              if (err != null) _snack('打开失败：$err');
+            },
           ),
           const Divider(height: 1, indent: 16, endIndent: 16),
           ListTile(

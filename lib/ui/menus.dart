@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart';
 
@@ -16,7 +17,64 @@ void tapFeedback() {
 
 /// 菜单统一文字样式（用户要求：字体和颜色不要参差不齐）。
 const _menuTextStyle = TextStyle(fontSize: 14, height: 1.3);
-const _headerTextStyle = TextStyle(fontSize: 13, fontWeight: FontWeight.w700);
+
+/// 磨砂玻璃底：菜单/弹层统一用它，参数来自设置里的「菜单模糊」两项。
+///
+/// 实现要点：
+/// - `BackdropFilter` 只模糊它**下方已绘制**的内容，所以必须包在裁剪后的
+///   容器里，否则模糊会溢出圆角；
+/// - 模糊半径 = 0 时不插 BackdropFilter（省一层离屏合成，低端机不白烧 GPU）；
+/// - 底色用主题 surface 按 menuOpacity 提不透明度，深浅主题各自成立。
+class FrostedPanel extends StatelessWidget {
+  const FrostedPanel({
+    super.key,
+    required this.child,
+    required this.color,
+    this.borderRadius = 10,
+    this.elevation = 12,
+    this.border,
+  });
+
+  final Widget child;
+
+  /// 底色（会被按设置里的不透明度提亮/压暗）。
+  final Color color;
+
+  final double borderRadius;
+  final double elevation;
+  final Border? border;
+
+  @override
+  Widget build(BuildContext context) {
+    final a = AppearanceState.instance;
+    final blur = a.menuBlur;
+    final radius = BorderRadius.circular(borderRadius);
+    Widget content = Material(
+      elevation: elevation,
+      borderRadius: radius,
+      clipBehavior: Clip.antiAlias,
+      color: Colors.transparent,
+      child: Container(
+        decoration: BoxDecoration(
+          color: color.withValues(alpha: a.menuOpacity),
+          borderRadius: radius,
+          border: border,
+        ),
+        child: child,
+      ),
+    );
+    if (blur > 0) {
+      content = ClipRRect(
+        borderRadius: radius,
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+          child: content,
+        ),
+      );
+    }
+    return content;
+  }
+}
 
 /// 菜单底部预留：安卓底部 tab 栏（约 56）+ 系统导航条。
 /// 菜单不得压进这块区域，否则看起来是「从 tab 栏下面/上面糊出来」（用户反馈）。
@@ -138,7 +196,6 @@ class _AnimatedPopupMenuRoute<T> extends PopupRoute<T> {
   _AnimatedPopupMenuRoute({
     required this.actions,
     required this.anchor,
-    required this.header,
     required this.screenSize,
     this.transitionDuration = const Duration(milliseconds: 150),
     this.barrierDismissible = true,
@@ -148,7 +205,6 @@ class _AnimatedPopupMenuRoute<T> extends PopupRoute<T> {
 
   final List<IconMenuAction> actions;
   final Offset anchor;
-  final String? header;
   final Size screenSize;
   // 字段本身即实现 PopupRoute 的抽象 getter（重复的 @override getter 是
   // duplicate_definition + 无限递归，已删除）
@@ -165,12 +221,11 @@ class _AnimatedPopupMenuRoute<T> extends PopupRoute<T> {
   Widget buildPage(BuildContext context, Animation<double> animation, Animation<double> secondaryAnimation) {
     // 计算菜单位置，确保不超出屏幕
     final itemHeight = 42.0;
-    final headerHeight = header != null ? 56.0 : 0.0;
     // 分组会插入 Divider（height 9），高度算错会让菜单底部被裁掉/悬空。
     final groups = groupMenuActions(actions);
     final dividerCount = groups.length - 1;
     final menuHeight =
-        headerHeight + actions.length * itemHeight + dividerCount * 9 + 16; // padding
+        actions.length * itemHeight + dividerCount * 9 + 16; // padding
     
     double left = anchor.dx;
     double top = anchor.dy;
@@ -227,24 +282,17 @@ class _AnimatedPopupMenuRoute<T> extends PopupRoute<T> {
                 begin: const Offset(0, -0.1),
                 end: Offset.zero,
               ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)),
-              child: Material(
-                elevation: 12,
-                borderRadius: BorderRadius.circular(10),
-                clipBehavior: Clip.antiAlias,
+              child: FrostedPanel(
                 color: Theme.of(context).colorScheme.surfaceContainerHigh,
+                border: Border.all(
+                  color: Theme.of(context)
+                      .colorScheme
+                      .outlineVariant
+                      .withValues(alpha: 0.45),
+                ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (header != null)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                        child: Text(
-                          header!,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: _headerTextStyle,
-                        ),
-                      ),
                     for (final group in groups) ...[
                       if (group != groups.first)
                         Divider(
@@ -303,11 +351,23 @@ class _HoverMenuItem extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final isDesktop = !YuChuanPlatform.isAndroid;
 
-    return InkWell(
+    // 悬浮高亮必须**自己画在菜单底色之上**，不能用 InkWell 的 hoverColor。
+    //
+    // 踩过的坑（两次）：菜单底是 `FrostedPanel`，结构为
+    //   Material(color: transparent) → Container(底色 alpha 0.82) → 内容
+    // InkWell 的 ink 绘制在 Material 背景层与子级之间，也就是**被那层
+    // 0.82 不透明度的 Container 盖住**。原来用 primaryContainer（饱和度高）
+    // 透出来的那点还看得见；换成 onSurface 低透明度后直接被盖没，
+    // 浅色发白、深色发黑，两头都几乎不可见。
+    //
+    // 现在用 MouseRegion 自己维护 hover 状态，把高亮画成子级里的一个
+    // 覆盖层 —— 它在 Container 之上，不受底色遮挡。颜色仍走 M3 状态层
+    // 思路（前景色低透明度），深色提亮、浅色压暗，两边都清晰。
+    return _HoverSurface(
       onTap: onSelected,
       mouseCursor: isDesktop ? SystemMouseCursors.click : MouseCursor.defer,
-      // 悬浮高亮交给 InkWell 自己：单层、无防抖、与点击反馈同源
-      hoverColor: scheme.primaryContainer.withValues(alpha: 0.5),
+      hoverColor: scheme.onSurface.withValues(alpha: 0.09),
+      pressColor: scheme.onSurface.withValues(alpha: 0.15),
       child: SizedBox(
         height: itemHeight,
         child: Padding(
@@ -323,18 +383,97 @@ class _HoverMenuItem extends StatelessWidget {
   }
 }
 
+/// 悬浮/按下的高亮层：画在**子级之上**，不会被菜单底色盖住。
+///
+/// 为什么不用 InkWell：ink 画在 Material 背景与子级之间，而菜单底是
+/// FrostedPanel 里一层 alpha 0.82 的 Container —— 高亮会被它盖掉大半。
+/// 自己用 MouseRegion + AnimatedContainer 画在子级里，颜色所见即所得。
+///
+/// 只保留**一套** hover 判定（这里），不再叠加 InkWell，避免两层不同步
+/// 导致闪烁（上一版踩过）。
+class _HoverSurface extends StatefulWidget {
+  const _HoverSurface({
+    required this.child,
+    required this.hoverColor,
+    required this.pressColor,
+    this.onTap,
+    this.mouseCursor = MouseCursor.defer,
+  });
+
+  final Widget child;
+  final Color hoverColor;
+  final Color pressColor;
+  final VoidCallback? onTap;
+  final MouseCursor mouseCursor;
+
+  @override
+  State<_HoverSurface> createState() => _HoverSurfaceState();
+}
+
+class _HoverSurfaceState extends State<_HoverSurface> {
+  bool _hovering = false;
+  bool _pressing = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = _pressing
+        ? widget.pressColor
+        : (_hovering ? widget.hoverColor : Colors.transparent);
+    return MouseRegion(
+      cursor: widget.mouseCursor,
+      onEnter: (_) => setState(() => _hovering = true),
+      onExit: (_) => setState(() {
+        _hovering = false;
+        _pressing = false;
+      }),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => setState(() => _pressing = true),
+        onTapCancel: () => setState(() => _pressing = false),
+        onTapUp: (_) => setState(() => _pressing = false),
+        onTap: widget.onTap,
+        child: Stack(
+          children: [
+            widget.child,
+            // 高亮层：铺满、不拦截命中（IgnorePointer），纯视觉。
+            Positioned.fill(
+              child: IgnorePointer(
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 90),
+                  curve: Curves.easeOut,
+                  decoration: BoxDecoration(
+                    color: color,
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// 带图标的操作菜单：Android 用底部菜单，桌面用右键自定义弹出菜单（有动画+防误触）。
 ///
-/// 消息气泡 / 文件卡片 / 文件 TAB 共用；[header] 是可选的标题行。
+/// 消息气泡 / 文件卡片 / 文件 TAB 共用。
+///
+/// 菜单**不带标题行**（用户要求：所有菜单都不要标题）。菜单的上下文由
+/// 触发它的那张卡片自己说明 —— 卡片就在菜单旁边，再抄一遍文件名/设备名
+/// 只是把第一项往下挤。
 /// 菜单外点击拦截：barrierColor=transparent + barrierDismissible=true。
 Future<String?> showIconMenu(
   BuildContext context, {
   required List<IconMenuAction> actions,
-  String? header,
   Offset? anchor,
+  bool forcePopup = false,
 }) {
-  // 设置里可切：底部弹层（安卓习惯）/ 就地弹出菜单（桌面习惯）
-  final useSheet = AppearanceState.instance.useBottomSheetMenus &&
+  // 设置里可切：底部弹层（安卓习惯）/ 就地弹出菜单（桌面习惯）。
+  // [forcePopup] 用于「双端必须一模一样」的场景（如输入框菜单）：
+  // 绕过设置，两端都走就地弹出菜单。
+  final useSheet = !forcePopup &&
+      AppearanceState.instance.useBottomSheetMenus &&
       Theme.of(context).platform == TargetPlatform.android;
   final groups = groupMenuActions(actions);
   tapFeedback();
@@ -350,25 +489,23 @@ Future<String?> showIconMenu(
     final route = _AnimatedPopupMenuRoute<String>(
       actions: actions,
       anchor: at,
-      header: header,
       screenSize: overlaySize,
     );
     return Navigator.push(context, route);
   }
   return showModalBottomSheet<String>(
     context: context,
-    builder: (sheetContext) => SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (header != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-              child: Text(header,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: _headerTextStyle),
-            ),
+    // 底部卡片同样走磨砂：菜单是浮层，纯色底在壁纸/内容上像贴了一块板子。
+    backgroundColor: Colors.transparent,
+    elevation: 0,
+    builder: (sheetContext) => FrostedPanel(
+      color: Theme.of(context).colorScheme.surfaceContainerHigh,
+      borderRadius: 16,
+      elevation: 0,
+      child: SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
           for (final group in groups) ...[
             if (group != groups.first)
               Divider(
@@ -402,8 +539,9 @@ Future<String?> showIconMenu(
                   Navigator.pop(sheetContext, a.id);
                 },
               ),
+            ],
           ],
-        ],
+        ),
       ),
     ),
   );

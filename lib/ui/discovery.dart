@@ -779,7 +779,7 @@ class _DeviceRowState extends State<_DeviceRow> {
     ];
     if (!mounted) return;
     final picked =
-        await showIconMenu(context, actions: actions, header: dev.name);
+        await showIconMenu(context, actions: actions);
     await runIconMenuAction(picked, actions);
   }
 }
@@ -953,4 +953,3 @@ class _DeviceDetailViewState extends State<DeviceDetailView> {
   }
 
 }
-

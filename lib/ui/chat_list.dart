@@ -45,6 +45,18 @@ class _ChatListPanelState extends State<ChatListPanel> {
         items.add(i);
       }
     }
+    // 默认接收设备**始终置顶**：它是资源管理器右键投递的落点，
+    // 用户设它就是为了「不用每次都找」。放在搜索过滤之后调整顺序，
+    // 过滤时它照样按关键词显隐，不会凭空多出一行。
+    final pinnedId = _state.defaultReceivePeerId;
+    if (pinnedId.isNotEmpty) {
+      final at = items.indexWhere(
+          (i) => _state.conversations[i].device.id == pinnedId);
+      if (at > 0) {
+        final pinned = items.removeAt(at);
+        items.insert(0, pinned);
+      }
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -88,9 +100,17 @@ class _ChatListPanelState extends State<ChatListPanel> {
                   ),
                 )
               : ListView.separated(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  padding: const EdgeInsets.only(top: 2, bottom: 6),
                   itemCount: items.length,
-                  separatorBuilder: (_, __) => const SizedBox(height: 2),
+                  // 微信式分隔：细线 + 左侧让开头像（indent 64 ≈ 头像宽 + 边距）。
+                  // 用主题色低透明度而不是写死灰色，深浅两套主题都自然。
+                  separatorBuilder: (_, __) => Divider(
+                    height: 1,
+                    thickness: 0.5,
+                    indent: 64,
+                    endIndent: 14,
+                    color: scheme.outlineVariant.withValues(alpha: 0.55),
+                  ),
                   itemBuilder: (context, i) =>
                       _ConversationRow(convIndex: items[i]),
                 ),
@@ -152,7 +172,13 @@ class _ConversationRowState extends State<_ConversationRow> {
         onLongPress: () => _showRowMenu(state, conv.device),
         onSecondaryTap: () => _showRowMenu(state, conv.device),
         child: AnimatedContainer(
+          // 浅色下悬浮「先闪一下灰」的根因：起始色写的是 `Colors.transparent`
+          // （透明**黑**），而目标色是浅灰 surfaceContainerHighest —— 补间动画
+          // 走的是 RGBA 线性插值，中途会经过「半透明黑」这个更暗的颜色，
+          // 看起来就是先闪一下灰。改成同一个颜色的 alpha=0 起步，插值只在
+          // 明度不变的前提下提不透明度，全程不会偏暗。
           duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOut,
           margin: const EdgeInsets.symmetric(horizontal: 8),
           padding: const EdgeInsets.fromLTRB(10, 10, 10, 10),
           decoration: BoxDecoration(
@@ -160,7 +186,7 @@ class _ConversationRowState extends State<_ConversationRow> {
                 ? scheme.primary.withValues(alpha: 0.10)
                 : hovered
                     ? scheme.surfaceContainerHighest.withValues(alpha: 0.6)
-                    : Colors.transparent,
+                    : scheme.surfaceContainerHighest.withValues(alpha: 0),
             borderRadius: BorderRadius.circular(12),
           ),
           child: Row(
@@ -328,6 +354,27 @@ class _ConversationRowState extends State<_ConversationRow> {
           run: () async => AppState.instance.setContactAvatar(dev.id, ''),
         ),
       IconMenuAction(
+        id: 'defaultReceive',
+        label: AppState.instance.defaultReceivePeerId == dev.id
+            ? '取消默认接收'
+            : '设为默认接收',
+        icon: AppState.instance.defaultReceivePeerId == dev.id
+            ? Icons.star
+            : Icons.star_border,
+        tone: AppState.instance.defaultReceivePeerId == dev.id
+            ? MenuTone.primary
+            : MenuTone.normal,
+        run: () async {
+          final state = AppState.instance;
+          final wasDefault = state.defaultReceivePeerId == dev.id;
+          state.setDefaultReceivePeer(wasDefault ? '' : dev.id);
+          if (mounted) {
+            OsdToast.success(
+                context, wasDefault ? '已取消默认接收' : '已设为默认接收：${dev.displayName}');
+          }
+        },
+      ),
+      IconMenuAction(
         id: 'copy',
         label: '复制设备信息',
         icon: Icons.copy_outlined,
@@ -370,7 +417,7 @@ class _ConversationRowState extends State<_ConversationRow> {
     ];
     if (!mounted) return;
     final picked =
-        await showIconMenu(context, actions: actions, header: dev.displayName);
+        await showIconMenu(context, actions: actions);
     await runIconMenuAction(picked, actions);
   }
 }
@@ -412,5 +459,4 @@ class DeviceAvatar extends StatelessWidget {
     );
   }
 }
-
 
